@@ -179,6 +179,62 @@ public class PckPatcher {
         }
     }
 
+    // ------------------------------------------------------------ entry api
+
+    public boolean hasEntry(String path) {
+        return entries.containsKey(path);
+    }
+
+    public byte[] readBytes(String path) throws IOException {
+        Entry e = entries.get(path);
+        if (e == null) {
+            return null;
+        }
+        byte[] data = new byte[(int) e.size];
+        raf.seek(fileBase + e.offset);
+        raf.readFully(data);
+        return data;
+    }
+
+    public String readText(String path) throws IOException {
+        byte[] data = readBytes(path);
+        return data == null ? null
+                : new String(data, java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    /** Appends data and rewrites the directory record for an existing entry. */
+    public void replaceEntry(String path, byte[] data) throws IOException {
+        Entry target = entries.get(path);
+        if (target == null) {
+            throw new IOException("нет записи в pck: " + path);
+        }
+        FileChannel ch = raf.getChannel();
+        long end = ch.size();
+        long misalign = end % ALIGN;
+        long pos = misalign == 0 ? end : end + (ALIGN - misalign);
+        if (pos != end) {
+            raf.seek(end);
+            raf.write(new byte[(int) (pos - end)]);
+        }
+        raf.seek(pos);
+        raf.write(data);
+        int pad = (int) (((long) data.length % ALIGN == 0)
+                ? 0 : ALIGN - ((long) data.length % ALIGN));
+        if (pad > 0) {
+            raf.seek(pos + data.length);
+            raf.write(new byte[pad]);
+        }
+
+        byte[] md5 = newMd5().digest(data);
+        raf.seek(target.recPos);
+        raf.write(longLE(pos - fileBase));
+        raf.write(longLE(data.length));
+        raf.write(md5);
+        raf.write(intLE(target.flags));
+        target.offset = pos - fileBase;
+        target.size = data.length;
+    }
+
     private MessageDigest newMd5() throws IOException {
         try {
             return MessageDigest.getInstance("MD5");

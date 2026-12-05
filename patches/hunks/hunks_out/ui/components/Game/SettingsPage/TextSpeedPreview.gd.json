@@ -1,0 +1,1 @@
+{"file":"ui/components/Game/SettingsPage/TextSpeedPreview.gd","hunks":[{"line":11,"del":1,"ins":["\tif not is_visible_in_tree() or text_speed_spk < Constants.EPSILON:"]}]}

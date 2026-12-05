@@ -1,0 +1,1 @@
+{"file":"addons/fmod/runtime/fmod_runtime_manager.gd","hunks":[{"line":16,"del":0,"ins":["\tset_process(false)"]}]}

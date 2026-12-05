@@ -1,0 +1,8 @@
+[configuration]
+entry_symbol = "threen_library_init"
+compatibility_minimum = 4.1
+
+[libraries]
+android.arm64 = "res://addons/threen/android/libthreen.so"
+android.debug.arm64 = "res://addons/threen/android/libthreen.so"
+android.release.arm64 = "res://addons/threen/android/libthreen.so"

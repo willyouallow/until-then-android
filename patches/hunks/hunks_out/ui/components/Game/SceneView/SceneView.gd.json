@@ -1,0 +1,1 @@
+{"file":"ui/components/Game/SceneView/SceneView.gd","hunks":[{"line":76,"del":1,"ins":["\t\t\tResourceLoader.load_threaded_request(_path, \"\", false, ResourceLoader.CACHE_MODE_REUSE)"]}]}

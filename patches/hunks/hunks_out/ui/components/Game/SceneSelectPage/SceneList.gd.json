@@ -1,0 +1,1 @@
+{"file":"ui/components/Game/SceneSelectPage/SceneList.gd","hunks":[{"line":104,"del":0,"ins":["var _prev_mod := Color(-1, -1, -1, -1)"]},{"line":105,"del":0,"ins":["\tif not is_visible_in_tree() or modulate == _prev_mod:","\t\treturn","\t_prev_mod = modulate"]}]}
