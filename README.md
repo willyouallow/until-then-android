@@ -102,8 +102,8 @@ repository, or from the Releases page.
 ## Building from source
 
 See [`docs/BUILD.md`](docs/BUILD.md). You need Android SDK build-tools and the
-Java sources in `src/launcher/`. The Android script overlays are bundled as
-`mod_patch.zip`.
+Java sources in `src/launcher/`. The Android patches live in `patches/`
+(line hunks only — no game code) and are bundled as `patch_bundle.zip`.
 
 ## Disclaimer
 

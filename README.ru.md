@@ -99,7 +99,8 @@ Android-поведение вшивается в пак при первом за
 ## Сборка из исходников
 
 См. [`docs/BUILD.md`](docs/BUILD.md). Нужны Android SDK build-tools и Java-исходники
-в `src/launcher/`. Android-оверлеи скриптов лежат в `mod_patch.zip`.
+в `src/launcher/`. Android-патчи лежат в `patches/`
+(только номера строк — без кода игры) и упакованы в `patch_bundle.zip`.
 
 ## Отказ от ответственности
 

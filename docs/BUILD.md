@@ -21,17 +21,19 @@ apktool d -s -o base base.apk
 ## 2. Drop in the launcher assets
 
 ```bash
-cp mod_patch.zip base/assets/
+cp patch_bundle.zip base/assets/
 cp ru_patch.zip  base/assets/   # optional, see below
 ```
 
-`mod_patch.zip` mirrors `res://` and contains the Android-specific script
-overlays (touch overlay hookup, option buttons, settings, GDExtension manifests
-for `android.arm64`, and the phone-UI fix). It is already shipped inside this
-APK. To build your own from a patched project:
+`patch_bundle.zip` is built from `patches/` and contains **no game code**:
+only line numbers with the lines this project adds, our own GDExtension
+manifests, and a binary delta for `project.binary`. The launcher applies it to
+the user's own `.pck` on first run.
+
+Rebuild the bundle after editing `patches/`:
 
 ```bash
-cd your-project/android-overrides && zip -qr -9 ../../mod_patch.zip .
+cd patches && zip -qr ../patch_bundle.zip hunks files project.binary.bdelta
 ```
 
 `ru_patch.zip` is the optional Russian translation and is **not** committed —
