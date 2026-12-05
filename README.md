@@ -32,10 +32,6 @@ starts the engine.
 
 ## Screenshots
 
-| Launcher | File picker |
-|---|---|
-| ![Launcher](docs/screenshots/01-launcher.png) | ![Picker](docs/screenshots/02-picker.png) |
-
 | In-game touch controls | Pause menu |
 |---|---|
 | ![Gameplay](docs/screenshots/03-gameplay.png) | ![Pause](docs/screenshots/04-pause.png) |
