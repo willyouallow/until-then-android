@@ -1,5 +1,7 @@
 # Until Then — Android Loader
 
+**🌐 Languages:** **English** · [Русский](README.ru.md)
+
 Play **Until Then** (Polychroma Games) on Android using your own copy of the game.
 
 This is a **native Android port**, not an emulator. The game's Godot 4.1 engine
