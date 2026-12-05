@@ -38,7 +38,7 @@ import java.nio.channels.FileChannel;
 public class LauncherActivity extends Activity {
 
     public static final String PCK_NAME = "UntilThen.pck";
-    public static final String MOD_ZIP_ASSET = "mod_patch.zip";
+    public static final String MOD_ZIP_ASSET = "patch_bundle.zip";
     public static final String RU_ZIP_ASSET = "ru_patch.zip";
 
     private static final int REQ_PICK = 1001;
@@ -184,8 +184,31 @@ public class LauncherActivity extends Activity {
     }
 
     private int patchWith(File zip, String label) throws IOException {
+        return patchWith(zip, label, false);
+    }
+
+    private int patchWith(File zip, String label, boolean isPatchBundle)
+            throws IOException {
         PckPatcher patcher = new PckPatcher(getPackFile());
         try {
+            if (isPatchBundle) {
+                try (java.util.zip.ZipFile zf = new java.util.zip.ZipFile(zip)) {
+                    return PatchApplier.apply(zf, patcher, new PckPatcher.Progress() {
+                        @Override
+                        public void onProgress(int done, int total, String name) {
+                            ui.post(() -> {
+                                bar.setProgress(done * 1000 / Math.max(total, 1));
+                                status.setText(label + ": " + done + " of " + total);
+                            });
+                        }
+
+                        @Override
+                        public boolean isCancelled() {
+                            return cancelRequested;
+                        }
+                    });
+                }
+            }
             return patcher.patchFromZip(zip, new PckPatcher.Progress() {
                 @Override
                 public void onProgress(int done, int total, String name) {
@@ -408,7 +431,7 @@ public class LauncherActivity extends Activity {
                 return;
             }
             File zip = extractAsset(MOD_ZIP_ASSET);
-            int n = patchWith(zip, "Android mods");
+            int n = patchWith(zip, "Android mods", true);
             zip.delete();
             if (n == 0) {
                 throw new IOException("mods do not match this game version");
