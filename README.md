@@ -2,11 +2,14 @@
 
 Play **Until Then** (Polychroma Games) on Android using your own copy of the game.
 
-This is a small Android launcher that runs the game's Godot engine with a `.pck`
-archive you already own. It ships **no game data** — you pick your own
-`UntilThen.pck`, and the app does the rest: copies it into private storage,
-applies the Android patches, optionally embeds a Russian fan translation, and
-starts the engine.
+This is a **native Android port**, not an emulator. The game's Godot 4.1 engine
+(`libgodot_android.so`) and its GDExtension modules are compiled for **arm64**
+and executed directly by the phone's CPU — no x86 translation, no compatibility
+layer, no virtual machine.
+
+The app ships **no game data**: you pick your own `UntilThen.pck`. The launcher
+copies it into app storage, applies the Android patches, optionally embeds a
+Russian fan translation, and starts the engine on that pack.
 
 > Until Then and all of its assets belong to Polychroma Games. This project
 > contains none of them and is not affiliated with or endorsed by the
@@ -60,6 +63,19 @@ starts the engine.
 3. Pick your `UntilThen.pck`.
 4. Wait for the copy, choose whether to embed the Russian translation.
 5. The game starts. On later launches it goes straight into the game.
+
+## Native, not emulated
+
+| | This project | Emulator |
+|---|---|---|
+| Engine | Godot 4.1 built for arm64 | emulates another machine |
+| Game code | native ARM, runs directly | translated / interpreted |
+| Perf overhead | none from the launcher | CPU/GPU emulation cost |
+| Needs game data | yes (your `.pck`) | yes (ROM/ISO) |
+
+Everything that executes is native ARM code. The `.pck` contains data only
+(scenes, textures, audio, scripts interpreted by the engine), so pointing the
+engine at your pack is enough to run the game.
 
 ## How it works
 
