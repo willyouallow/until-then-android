@@ -1,0 +1,12 @@
+# Build output
+*.idsig
+build/
+out/
+base/
+
+# Local translation pack (derived from the game, never commit)
+ru_patch.zip
+
+# OS
+.DS_Store
+Thumbs.db
