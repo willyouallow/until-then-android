@@ -1,7 +1,8 @@
 """Small readers for the existing APK's binary XML, DEX class list and alignment.
 
-No resource compilation: only existing integer manifest attributes are changed.
+No resource compilation: edit integers and equal-length manifest strings only.
 """
+import re
 import struct
 import zipfile
 
@@ -53,12 +54,22 @@ def manifest_attributes(data):
                 value_type, value = data[at + 15], struct.unpack_from('<I', data, at + 16)[0]
                 yield element, pool[name], pool[value] if value_type == 3 else value, value_type, at
 
-def update_manifest(data, version_code=None, test_package=False, version_name=None):
+ORIGINAL_PACKAGE = 'com.polychroma.untilthen'
+RELEASE_PACKAGE = 'com.polychroma.untilport'
+TEST_PACKAGE = 'com.polychroma.untiltest'
+
+def update_manifest(data, version_code=None, test_package=False, version_name=None, application_id=None):
     output = bytearray(data)
     attrs = list(manifest_attributes(data))
     values = {(element, name): value for element, name, value, _, _ in attrs}
-    if values.get(('manifest', 'package')) != 'com.polychroma.untilthen':
+    base_package = values.get(('manifest', 'package'))
+    if base_package not in (ORIGINAL_PACKAGE, RELEASE_PACKAGE, TEST_PACKAGE):
         raise ValueError('This builder expects the Until Then loader base APK')
+    if test_package and application_id:
+        raise ValueError('Choose either a test package or an application ID')
+    target_package = TEST_PACKAGE if test_package else application_id or base_package
+    if not re.fullmatch(r'[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+', target_package) or len(target_package) != len(base_package):
+        raise ValueError('Application ID must be a valid equal-length package identifier')
     changes = {('manifest', 'versionCode'): version_code or int(values['manifest', 'versionCode']) + 1,
                ('uses-sdk', 'minSdkVersion'): max(24, int(values['uses-sdk', 'minSdkVersion']))}
     for element, name, value, kind, at in attrs:
@@ -100,18 +111,18 @@ def update_manifest(data, version_code=None, test_package=False, version_name=No
             result = result.replace(before, after)
         if changed != 1:
             raise ValueError('Unexpected versionName string pool')
-    if test_package:
+    if target_package != base_package:
         # Equal-length identifiers preserve string-pool offsets and class names.
         for suffix in ['', '.fileprovider']:
-            old = 'com.polychroma.untilthen' + suffix
-            new = 'com.polychroma.untiltest' + suffix
+            old = base_package + suffix
+            new = target_package + suffix
             changed = 0
             for encoding, terminator in [('utf-8', b'\0'), ('utf-16le', b'\0\0')]:
                 before, after = old.encode(encoding) + terminator, new.encode(encoding) + terminator
                 changed += result.count(before)
                 result = result.replace(before, after)
             if changed != 1:
-                raise ValueError('Unexpected test package string pool')
+                raise ValueError('Unexpected application ID string pool')
     return result
 
 def dex_classes(data):

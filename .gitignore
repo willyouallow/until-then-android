@@ -6,6 +6,9 @@ base/
 __pycache__/
 *.keystore
 *.jks
+*.p12
+*.pfx
+*.password
 *.[pP][cC][kK]
 
 # Local translation pack (derived from the game, never commit)

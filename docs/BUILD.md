@@ -51,6 +51,8 @@ The installer's hash checks must not be disabled to accept a changed patch.
 python tools/build_apk.py --tools-dir "$SDK_JARS"   --output build/UntilThen-fixed-unsigned.apk
 ```
 
+The default release application ID is `com.polychroma.untilport`. It is separate
+from v1.0.0 (`com.polychroma.untilthen`) because its old signing key is unavailable.
 All `src/launcher/*.java` files are compiled. The new DEX replaces the base's
 launcher-only `classes3.dex`. The script verifies that the two engine DEX files,
 resources and other native libraries retain identical bytes, checks APK CRCs and ZIP
@@ -70,12 +72,17 @@ The base APK's optional `assets/ru_patch.zip` is excluded by default. Include a
 locally prepared translation only explicitly with `--translation /path/to/ru_patch.zip`.
 Keep it outside Git. This is separate from the Android compatibility patches.
 
-Sign with your own existing release key to preserve compatibility with installed
-versions. The repository does not contain that private key.
+Use the permanent v1.1.0 release key for future updates of the new package. Keep
+the keystore and its password outside the repository and outside temporary build
+folders, with a separate backup. The repository contains neither. This key does
+not update the old v1.0.0 package.
+
+Published v1.1.0 signing certificate SHA-256:
+`b00dae0748575a14b15ea9d4002ae0733356607abe06cb2ee20e0b839a356a1f`.
 
 ```sh
 # Set UNTIL_KS_PASS locally, without committing it or writing it into scripts.
-python tools/build_apk.py --tools-dir "$SDK_JARS"   --keystore /private/path/release.jks --alias untilthen   --output build/UntilThen-Loader.apk
+python tools/build_apk.py --tools-dir "$SDK_JARS" --version-code 7 --version-name 1.1 --keystore /private/path/release-v2.p12 --alias untilthen --output build/UntilThen-Loader.apk
 ```
 
 Signing is followed by `apksigner verify` and another alignment check. Alignment
@@ -85,7 +92,24 @@ signed by another key. Do not uninstall a user's game to work around that mismat
 
 Use `--test-package` for a disposable `com.polychroma.untiltest` build alongside
 the existing app. It has separate saves and its own imported PCK. The normal
-package remains `com.polychroma.untilthen`.
+release package is `com.polychroma.untilport`. The builder accepts the original,
+new release and test bases. `--application-id` optionally selects an equal-length
+identifier; it updates the manifest, FileProvider authority and Godot pack path
+without renaming engine or launcher classes. Do not combine it with `--test-package`.
+
+## Save backups
+
+The APK imports and exports portable user-data ZIPs with Android's document
+picker. It never requests root or broad storage permissions. `SaveTransfer`
+validates paths, entry count, CRC, size and optional manifest checksums before
+touching current saves. It keeps a portable pre-import backup and a recoverable
+copy of the old profile until the replacement commits. `LauncherActivity`
+recovers an interrupted import before starting Godot and closes its own engine
+before user-data operations. PCK and install state are excluded.
+
+See [MIGRATION.md](MIGRATION.md) for user steps and the unavoidable limitation of
+old Android private data. `tools/backup_user_data.py` exports any already
+accessible save folder; it does not request or grant extra access.
 
 ## Checks
 
@@ -98,6 +122,9 @@ JSON parsing, upgrades, idempotence, preflight failure, cancellation rollback,
 64-bit offsets, unknown-size streams, source changes, interrupted publication,
 and forced JVM termination during append/index/commit. No original game data
 is needed for these tests.
+The same command exercises `SaveTransfer` round trips, previous-profile restore,
+plain PC ZIPs, malicious/truncated/oversized archives, linked destinations and
+rollback after forcibly terminating a JVM during save replacement.
 
 For optional integration with a supported original PCK:
 

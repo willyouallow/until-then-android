@@ -10,7 +10,8 @@ import pathlib
 import re
 import shutil
 import zipfile
-from apk_format import aligned_entry, dex_classes, manifest_attributes, update_manifest, verify_alignment
+from apk_format import (aligned_entry, dex_classes, manifest_attributes, update_manifest,
+                        verify_alignment, RELEASE_PACKAGE, TEST_PACKAGE)
 from build_bundle import build
 from java_tools import run_java
 from native_patches import INK_LIBRARY, fix_ink_globals
@@ -25,11 +26,15 @@ def main():
     parser.add_argument('--version-code', type=int)
     parser.add_argument('--version-name', help='Display version, same encoded length as the base (e.g. 1.1)')
     parser.add_argument('--test-package', action='store_true', help='Install beside the existing game, with separate data')
+    parser.add_argument('--application-id', help='Equal-length Android package; defaults to the new release package')
     parser.add_argument('--translation', type=pathlib.Path, help='Explicitly include your optional translation ZIP')
     parser.add_argument('--output', type=pathlib.Path, default=ROOT / 'build/UntilThen-fixed-unsigned.apk')
     parser.add_argument('--keystore', type=pathlib.Path)
     parser.add_argument('--alias', default='untilthen')
     args = parser.parse_args()
+    if args.test_package and args.application_id:
+        parser.error('Choose either --test-package or --application-id')
+    target_package = TEST_PACKAGE if args.test_package else args.application_id or RELEASE_PACKAGE
     sdk = args.tools_dir
     for name in ['android.jar', 'r8.jar'] + (['apksigner.jar'] if args.keystore else []):
         if not (sdk / name).is_file():
@@ -56,6 +61,8 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     unsigned = args.output.with_name(args.output.stem + '.unsigned.apk') if args.keystore else args.output
     with zipfile.ZipFile(args.base) as original, zipfile.ZipFile(unsigned, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as output:
+        base_values = {(e, n): v for e, n, v, _, _ in manifest_attributes(original.read('AndroidManifest.xml'))}
+        base_package = base_values['manifest', 'package']
         if len(set(original.namelist())) != len(original.namelist()):
             raise ValueError('Base APK has duplicate entries')
         if any(not name.startswith('Lcom/polychroma/untilthen/') for name in dex_classes(original.read('classes3.dex'))):
@@ -70,9 +77,9 @@ def main():
                 raise ValueError('Base APK unexpectedly contains a game PCK')
             data = original.read(name)
             if name == 'AndroidManifest.xml':
-                data = update_manifest(data, args.version_code, args.test_package, args.version_name)
-            if name == 'assets/_cl_' and args.test_package:
-                data = data.replace(b'com.polychroma.untilthen', b'com.polychroma.untiltest')
+                data = update_manifest(data, args.version_code, False, args.version_name, target_package)
+            if name == 'assets/_cl_':
+                data = data.replace(base_package.encode(), target_package.encode())
             if name == INK_LIBRARY:
                 data = fix_ink_globals(data)
             aligned_entry(output, name, data, info.compress_type)
@@ -87,15 +94,19 @@ def main():
                 if output.read(name) != fix_ink_globals(original.read(name)):
                     raise ValueError('Native Ink patch verification failed')
                 continue
-            if name.startswith('lib/') or name in ['classes.dex', 'classes2.dex', 'resources.arsc'] or name == 'assets/_cl_' and not args.test_package:
+            if name.startswith('lib/') or name in ['classes.dex', 'classes2.dex', 'resources.arsc'] or name == 'assets/_cl_' and target_package == base_package:
                 if original.read(name) != output.read(name):
                     raise ValueError('Base engine changed: ' + name)
-        required = ['LauncherActivity', 'PckPatcher', 'PatchApplier', 'PackImporter', 'PackFiles']
+        required = ['LauncherActivity', 'PckPatcher', 'PatchApplier', 'PackImporter', 'PackFiles', 'SaveTransfer']
         names = dex_classes(output.read('classes3.dex'))
         for name in required:
             if 'Lcom/polychroma/untilthen/' + name + ';' not in names:
                 raise ValueError('Missing launcher class: ' + name)
         values = {(element, name): value for element, name, value, _, _ in manifest_attributes(output.read('AndroidManifest.xml'))}
+        if values['manifest', 'package'] != target_package or values['provider', 'authorities'] != target_package + '.fileprovider':
+            raise ValueError('Application ID/provider verification failed')
+        if target_package.encode() not in output.read('assets/_cl_'):
+            raise ValueError('Godot pack path verification failed')
         if args.version_name is not None and values['manifest', 'versionName'] != args.version_name:
             raise ValueError('APK versionName verification failed')
         print('Manifest:', {key[1]: value for key, value in values.items() if key in [('manifest', 'package'), ('manifest', 'versionCode'), ('manifest', 'versionName'), ('uses-sdk', 'minSdkVersion')]})

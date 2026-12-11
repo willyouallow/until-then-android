@@ -2,9 +2,9 @@
 
 English · [Русский](README.ru.md)
 
-**Release status:** The fixes below are available in source. The published
-v1.0.0 APK predates them. An APK that can update v1.0.0 is pending recovery of
-the original signing key.
+**Version 1.1.0 uses a new package and signing key.** It installs beside v1.0.0,
+and does not update or automatically import data from that old app. Keep the old
+installation if you need its progress. [Download the new release](https://github.com/willyouallow/until-then-android/releases/tag/v1.1.0).
 
 An Android Godot 4.1.4 host for your own PC copy of Until Then. Install a signed
 APK, select the original `UntilThen.pck` with Android's document picker, and wait
@@ -36,6 +36,26 @@ The original remains untouched. Interrupted imports can resume after checking th
 entire existing prefix. Cancellation keeps a partial copy. Installation errors do
 not start the engine; an undo journal recovers interrupted writes. APK upgrades
 check patch revisions and update the existing import without selecting a PCK again.
+This applies to future updates of the new app. On the first move from v1.0.0,
+select your original PCK again.
+
+## Saves and settings
+
+The launcher's **Saves & settings** menu imports and exports ZIP backups without
+root. It includes `savegame.res`, its backup, `settings.res`, `input.res` and
+`store/` scene state. PCKs, game scripts and caches are excluded. You can also
+import a ZIP of your PC save-directory contents with `savegame.res` at the ZIP
+root. Save first and close the game before transferring a backup.
+
+Import validates the complete archive before replacing data, saves an automatic
+backup of the current profile, and recovers interrupted imports before starting
+Godot. **Export previous backup** lets you recover the profile from before the
+last import. The launcher waits for **Start game**, keeping these controls available.
+
+The old v1.0.0 Android app has no backup export and disables Android system
+backup. On a normal phone its private data cannot be extracted by the new app;
+this feature cannot provide automatic migration from that old installation.
+Use an existing accessible backup or PC saves. See [migration instructions](docs/MIGRATION.md).
 
 Touch controls include a D-pad/stick, A/B/X/Y, LB/RB, SKIP, pause and 4K rhythm
 mode. Input is released on focus loss, resizing and mode changes. Android receives
@@ -53,8 +73,9 @@ does not require selecting the original PCK again.
 
 See [BUILD.md](docs/BUILD.md). The build compiles all launcher Java files and
 creates a deterministic manifest-backed bundle. Ordinary APK builds need no PCK.
-The root `UntilThen-Loader.apk` is the engine base. Sign releases with your own
-key; updating an existing install requires its original signing key. A temporary
+The root `UntilThen-Loader.apk` is the engine base. The release package is
+`com.polychroma.untilport`; all its future releases must keep its new signing
+key. Updating an existing install requires its original signing key. A temporary
 test signature cannot update an APK signed with another key. Use `--test-package`
 to install a separate test copy alongside it.
 
