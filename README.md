@@ -2,6 +2,10 @@
 
 English · [Русский](README.ru.md)
 
+**Release status:** The fixes below are available in source. The published
+v1.0.0 APK predates them. An APK that can update v1.0.0 is pending recovery of
+the original signing key.
+
 An Android Godot 4.1.4 host for your own PC copy of Until Then. Install a signed
 APK, select the original `UntilThen.pck` with Android's document picker, and wait
 for import. No manual extraction or patch preparation is needed.

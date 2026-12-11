@@ -1,5 +1,8 @@
 # Until Then Android Loader 1.1.0
 
+Unreleased: source changes are published; the APK release is pending recovery
+of the signing key used for v1.0.0.
+
 Fixes the chapter 2 progression blocker after taking out the garbage. The native
 Ink runtime now preserves shared story flags and interaction counts between
 short dialogues, allowing the hallway to unlock normally.
