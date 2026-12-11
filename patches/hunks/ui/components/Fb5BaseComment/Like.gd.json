@@ -1,0 +1,1 @@
+{"file":"ui/components/Fb5BaseComment/Like.gd","hunks":[{"line":85,"del":1,"ins":["\treturn Utils.has_controller_input()"]}]}

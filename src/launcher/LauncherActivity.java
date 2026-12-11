@@ -1,604 +1,410 @@
 package com.polychroma.untilthen;
 
-import android.app.Activity;
-import android.app.AlertDialog;
-import android.content.Intent;
-import android.content.SharedPreferences;
+import android.app.*;
+import android.content.*;
+import android.database.Cursor;
 import android.graphics.Color;
-import android.graphics.Typeface;
 import android.net.Uri;
-import android.os.Bundle;
-import android.os.Handler;
-import android.os.Looper;
-import android.os.ParcelFileDescriptor;
-import android.view.Gravity;
-import android.view.View;
-import android.view.ViewGroup;
-import android.view.WindowManager;
-import android.widget.Button;
-import android.widget.LinearLayout;
-import android.widget.ProgressBar;
-import android.widget.TextView;
+import android.os.*;
+import android.provider.OpenableColumns;
+import android.view.*;
+import android.widget.*;
+import java.io.*;
 
-import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
-import java.io.IOException;
-import java.nio.channels.FileChannel;
+/** Owns import/installation in :launcher; game data is always supplied by its owner. */
+public final class LauncherActivity extends Activity {
+  public static final String PCK_NAME = "UntilThen.pck",
+      MOD_ZIP_ASSET = "patch_bundle.zip",
+      RU_ZIP_ASSET = "ru_patch.zip";
+  private static final int PICK = 1001;
+  private static final Handler UI = new Handler(Looper.getMainLooper());
+  private static volatile LauncherActivity active;
+  private static volatile boolean running, initialized, cancelled;
+  private static volatile String phase = "idle",
+      message = "Select UntilThen.pck from your PC copy of the game.";
+  private static volatile int progress = -1;
+  private TextView status;
+  private ProgressBar bar;
+  private Button action, choose;
+  private AlertDialog languageDialog;
+  private boolean launched;
 
-/**
- * Launcher for Until Then.
- *
- * First run: the user picks their own UntilThen.pck (from a copy of the game
- * they own), it is copied into app storage, they choose whether to embed the
- * Russian translation, and then the Godot engine is started on that copy.
- *
- * No game data is bundled in this APK. The pack is supplied by the user.
- */
-public class LauncherActivity extends Activity {
+  @Override
+  protected void onCreate(Bundle saved) {
+    super.onCreate(saved);
+    active = this;
+    getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    buildUi();
+    render();
+  }
 
-    public static final String PCK_NAME = "UntilThen.pck";
-    public static final String MOD_ZIP_ASSET = "patch_bundle.zip";
-    public static final String RU_ZIP_ASSET = "ru_patch.zip";
-
-    private static final int REQ_PICK = 1001;
-    private static final int MAGIC_GDPC = 0x43504447; // 'GDPC' LE
-    private static final long MIN_PCK_BYTES = 100L * 1024 * 1024;
-    private static final String PREFS = "launcher";
-    private static final String KEY_URI = "pck_uri";
-    private static final String KEY_RU = "ru_applied";     // 0 = no, 1 = yes
-    private static final String KEY_STEAM = "pck_steam_md5";
-
-    private boolean launchedGame = false;
-    private boolean resumedOnce = false;
-    private volatile boolean busy = false;
-    private volatile boolean cancelRequested = false;
-    private volatile boolean ruChoiceMade = false;
-
-    private LinearLayout root;
-    private TextView title;
-    private TextView status;
-    private ProgressBar bar;
-    private Button action;
-
-    private final Handler ui = new Handler(Looper.getMainLooper());
-
-    @Override
-    protected void onCreate(Bundle savedInstanceState) {
-        super.onCreate(savedInstanceState);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        buildUi();
+  @Override
+  protected void onResume() {
+    super.onResume();
+    active = this;
+    if (!supportedDevice()) {
+      update("unsupported", "This build requires Android 7.0+ and Vulkan 1.0 support.", -1);
+      return;
     }
+    render();
+    if (!initialized && !running) {
+      initialized = true;
+      work(this::bootstrap);
+    }
+  }
 
-    private void buildUi() {
-        root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setGravity(Gravity.CENTER);
-        root.setBackgroundColor(Color.BLACK);
-        int pad = dp(28);
-        root.setPadding(pad, pad, pad, pad);
+  @Override
+  protected void onDestroy() {
+    if (active == this) active = null;
+    if (languageDialog != null) languageDialog.dismiss();
+    super.onDestroy();
+  }
 
-        title = new TextView(this);
-        title.setText("Until Then");
-        title.setTextColor(Color.WHITE);
-        title.setTextSize(30);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setGravity(Gravity.CENTER);
-        root.addView(title);
+  private Context app() {
+    return getApplicationContext();
+  }
 
-        status = new TextView(this);
-        status.setTextColor(Color.parseColor("#C8C8C8"));
-        status.setTextSize(15);
-        status.setGravity(Gravity.CENTER);
-        status.setPadding(0, pad / 2, 0, pad / 2);
-        root.addView(status, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+  private File pack() {
+    return new File(getFilesDir(), PCK_NAME);
+  }
 
-        bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        bar.setMax(1000);
-        bar.setVisibility(View.GONE);
-        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(10));
-        blp.topMargin = pad / 2;
-        blp.bottomMargin = pad / 2;
-        root.addView(bar, blp);
+  private File part() {
+    return new File(getFilesDir(), PCK_NAME + ".part");
+  }
 
-        action = new Button(this);
-        action.setText("Select UntilThen.pck");
-        action.setOnClickListener(v -> {
-            if (busy) {
-                cancelRequested = true;
-                status.setText("Cancelling…");
-            } else {
-                pickPack();
-            }
+  private void buildUi() {
+    LinearLayout root = new LinearLayout(this);
+    root.setOrientation(LinearLayout.VERTICAL);
+    root.setGravity(Gravity.CENTER);
+    root.setPadding(40, 24, 40, 24);
+    root.setBackgroundColor(Color.BLACK);
+    TextView title = new TextView(this);
+    title.setText("Until Then");
+    title.setTextSize(30);
+    title.setTextColor(Color.WHITE);
+    root.addView(title);
+    status = new TextView(this);
+    status.setTextColor(Color.LTGRAY);
+    status.setGravity(Gravity.CENTER);
+    status.setPadding(0, 20, 0, 20);
+    root.addView(status, new LinearLayout.LayoutParams(-1, -2));
+    bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+    bar.setMax(1000);
+    root.addView(bar, new LinearLayout.LayoutParams(-1, 18));
+    action = new Button(this);
+    root.addView(action, new LinearLayout.LayoutParams(-1, -2));
+    choose = new Button(this);
+    choose.setText("Choose another PCK");
+    choose.setOnClickListener(v -> pick());
+    root.addView(choose, new LinearLayout.LayoutParams(-1, -2));
+    setContentView(root);
+  }
+
+  private static void update(String next, String text, int value) {
+    phase = next;
+    message = text;
+    progress = value;
+    UI.post(
+        () -> {
+          LauncherActivity a = active;
+          if (a != null && !a.isFinishing()) a.render();
         });
-        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        alp.topMargin = pad / 2;
-        root.addView(action, alp);
+  }
 
-        setContentView(root);
+  private void render() {
+    status.setText(message);
+    bar.setVisibility(running ? View.VISIBLE : View.GONE);
+    bar.setIndeterminate(progress < 0);
+    if (progress >= 0) bar.setProgress(progress);
+    choose.setVisibility(
+        !running && !phase.equals("language") && !phase.equals("ready") ? View.VISIBLE : View.GONE);
+    action.setEnabled(true);
+    if (phase.equals("unsupported")) {
+      choose.setVisibility(View.GONE);
+      action.setText("Unsupported device");
+      action.setEnabled(false);
+      return;
     }
-
-    @Override
-    protected void onResume() {
-        super.onResume();
-        if (launchedGame) {
-            finish();
-            return;
-        }
-        if (busy) {
-            return;
-        }
-        if (getPackFile().isFile()) {
-            warmUpThenStart();
-            return;
-        }
-        if (resumedOnce) {
-            return;
-        }
-        resumedOnce = true;
-
-        File part = new File(getFilesDir(), PCK_NAME + ".part");
-        String savedUri = prefs().getString(KEY_URI, null);
-        if (part.isFile() && part.length() > 0 && savedUri != null) {
-            status.setText("Found an unfinished copy (" + mb(part.length()) + ").");
-            action.setText("Resume copying");
-            action.setOnClickListener(v -> {
-                action.setOnClickListener(null);
-                startCopy(Uri.parse(savedUri));
-            });
-        } else {
-            status.setText("You need UntilThen.pck from your own copy of the game.\n"
-                    + "Steam -> Manage -> Browse local files.");
-        }
+    if (running) {
+      action.setText("Cancel");
+      action.setOnClickListener(
+          v -> {
+            cancelled = true;
+            action.setEnabled(false);
+            status.setText("Cancelling safely…");
+          });
+    } else if (phase.equals("ready")) {
+      action.setText("Start game");
+      action.setOnClickListener(v -> startGame());
+      if (!launched) startGame();
+    } else if (phase.equals("language")) {
+      action.setText("Select language");
+      action.setOnClickListener(v -> askRussian());
+      askRussian();
+    } else {
+      String uri = getSharedPreferences("launcher", MODE_PRIVATE).getString("pck_uri", null);
+      boolean complete = PackImporter.complete(part()), resume = part().isFile() && uri != null;
+      action.setText(
+          complete
+              ? "Retry installation"
+              : resume
+                  ? "Resume importing"
+                  : pack().isFile() ? "Retry installation" : "Select UntilThen.pck");
+      action.setOnClickListener(
+          v -> {
+            if (complete) {
+              Context c = app();
+              File p = part();
+              work(() -> install(c, p, false));
+            } else if (resume) copy(Uri.parse(uri));
+            else if (pack().isFile()) work(this::bootstrap);
+            else pick();
+          });
     }
+  }
 
-    private SharedPreferences prefs() {
-        return getSharedPreferences(PREFS, MODE_PRIVATE);
-    }
+  private interface Job {
+    void run() throws Exception;
+  }
 
-    private File getPackFile() {
-        return new File(getFilesDir(), PCK_NAME);
-    }
-
-    private File getAssetZip(String asset) {
-        return new File(getCacheDir(), asset);
-    }
-
-    private File extractAsset(String asset) throws IOException {
-        File out = new File(getCacheDir(), asset);
-        try (java.io.InputStream in = getAssets().open(asset);
-             FileOutputStream fos = new FileOutputStream(out)) {
-            byte[] buf = new byte[1 << 20];
-            int n;
-            while ((n = in.read(buf)) > 0) {
-                if (cancelRequested) {
-                    throw new IOException("cancelled");
-                }
-                fos.write(buf, 0, n);
-            }
-        }
-        return out;
-    }
-
-    private int patchWith(File zip, String label) throws IOException {
-        return patchWith(zip, label, false);
-    }
-
-    private int patchWith(File zip, String label, boolean isPatchBundle)
-            throws IOException {
-        PckPatcher patcher = new PckPatcher(getPackFile());
-        try {
-            if (isPatchBundle) {
-                try (java.util.zip.ZipFile zf = new java.util.zip.ZipFile(zip)) {
-                    return PatchApplier.apply(zf, patcher, new PckPatcher.Progress() {
-                        @Override
-                        public void onProgress(int done, int total, String name) {
-                            ui.post(() -> {
-                                bar.setProgress(done * 1000 / Math.max(total, 1));
-                                status.setText(label + ": " + done + " of " + total);
-                            });
-                        }
-
-                        @Override
-                        public boolean isCancelled() {
-                            return cancelRequested;
-                        }
+  private static synchronized void work(Job job) {
+    if (running) return;
+    running = true;
+    cancelled = false;
+    update("working", "Checking game files…", -1);
+    new Thread(
+            () -> {
+              try {
+                job.run();
+              } catch (Throwable ex) {
+                String text = ex.getMessage();
+                update("error", text == null ? ex.toString() : text, -1);
+              } finally {
+                running = false;
+                UI.post(
+                    () -> {
+                      LauncherActivity a = active;
+                      if (a != null) a.render();
                     });
-                }
-            }
-            return patcher.patchFromZip(zip, new PckPatcher.Progress() {
-                @Override
-                public void onProgress(int done, int total, String name) {
-                    if (done % 20 == 0 || done == total) {
-                        ui.post(() -> {
-                            bar.setProgress(done * 1000 / Math.max(total, 1));
-                            status.setText(label + ": " + done + " of " + total);
-                        });
-                    }
-                }
+              }
+            },
+            "UntilThen installer")
+        .start();
+  }
 
-                @Override
-                public boolean isCancelled() {
-                    return cancelRequested;
-                }
-            });
-        } finally {
-            patcher.close();
-        }
+  private void bootstrap() throws Exception {
+    PackFiles.recover(part(), pack());
+    PckPatcher.recover(part(), PatchApplier.stateFile(part()));
+    if (PatchApplier.stateFile(part()).isFile()) {
+      install(app(), part(), false);
+    } else if (pack().isFile()) {
+      install(app(), pack(), false);
+    } else
+      update(
+          "idle",
+          part().isFile()
+              ? "An unfinished import can be resumed."
+              : "Select UntilThen.pck from your PC copy of the game.",
+          -1);
+  }
+
+  private void pick() {
+    Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+    i.addCategory(Intent.CATEGORY_OPENABLE);
+    i.setType("*/*");
+    i.addFlags(
+        Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+    try {
+      startActivityForResult(i, PICK);
+    } catch (Exception ex) {
+      update("error", "Cannot open file picker: " + ex.getMessage(), -1);
     }
+  }
 
-    private void pickPack() {
-        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-        i.addCategory(Intent.CATEGORY_OPENABLE);
-        i.setType("*/*");
-        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
-                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
-        try {
-            startActivityForResult(i, REQ_PICK);
-        } catch (Throwable t) {
-            showError("Could not open the file picker: " + t);
-        }
+  @Override
+  protected void onActivityResult(int request, int result, Intent data) {
+    super.onActivityResult(request, result, data);
+    if (request != PICK || result != RESULT_OK || data == null || data.getData() == null) return;
+    Uri uri = data.getData();
+    try {
+      getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+    } catch (SecurityException ignored) {
     }
+    getSharedPreferences("launcher", MODE_PRIVATE)
+        .edit()
+        .putString("pck_uri", uri.toString())
+        .apply();
+    copy(uri);
+  }
 
-    @Override
-    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode != REQ_PICK) {
-            return;
-        }
-        if (resultCode != RESULT_OK || data == null || data.getData() == null) {
-            status.setText("No file selected.");
-            return;
-        }
-        Uri uri = data.getData();
-        try {
-            getContentResolver().takePersistableUriPermission(
-                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        } catch (Throwable ignored) {
-        }
-        prefs().edit().putString(KEY_URI, uri.toString()).apply();
-        startCopy(uri);
-    }
-
-    private void startCopy(Uri uri) {
-        File tmp = new File(getFilesDir(), PCK_NAME + ".part");
-        status.setText(tmp.isFile() && tmp.length() > 0
-                ? "Resuming from " + mb(tmp.length()) + "…"
-                : "Checking file…");
-        action.setText("Cancel");
-        busy = true;
-        cancelRequested = false;
-        bar.setVisibility(View.VISIBLE);
-        bar.setProgress(0);
-        new Thread(() -> copyWorker(uri)).start();
-    }
-
-    private void copyWorker(Uri uri) {
-        final File tmp = new File(getFilesDir(), PCK_NAME + ".part");
-        final File dst = getPackFile();
-
-        try {
-            ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r");
-            if (pfd == null) {
-                throw new IOException("could not open the selected file");
-            }
-            long size;
-            try (FileInputStream in = new FileInputStream(pfd.getFileDescriptor());
-                 FileChannel src = in.getChannel()) {
-                size = src.size();
-                if (size <= 0) {
-                    throw new IOException("the provider does not report the file size");
-                }
-                if (size < MIN_PCK_BYTES) {
-                    throw new IOException("file is too small: " + mb(size));
+  private void copy(Uri uri) {
+    Context context = app();
+    File target = part();
+    work(
+        () -> {
+          long reported = -1;
+          PckPatcher.recover(target, PatchApplier.stateFile(target));
+          File previousState = PatchApplier.stateFile(target);
+          if (previousState.exists() && !previousState.delete())
+            throw new IOException("Cannot reset previous import state.");
+          try (Cursor c =
+              context
+                  .getContentResolver()
+                  .query(uri, new String[] {OpenableColumns.SIZE}, null, null, null)) {
+            if (c != null && c.moveToFirst() && !c.isNull(0)) reported = c.getLong(0);
+          } catch (Exception ignored) {
+          }
+          final long length = reported;
+          PackImporter.copy(
+              new PackImporter.Source() {
+                public InputStream open() throws IOException {
+                  InputStream in = context.getContentResolver().openInputStream(uri);
+                  if (in == null) throw new IOException("Cannot open the selected PCK.");
+                  return in;
                 }
 
-                long done = tmp.isFile() ? tmp.length() : 0;
-                boolean append = done > 0 && done <= size;
-                if (!append) {
-                    done = 0;
+                public String identity() {
+                  return uri.toString();
                 }
 
-                try (FileOutputStream out = new FileOutputStream(tmp, append);
-                     FileChannel dch = out.getChannel()) {
-                    if (append) {
-                        dch.position(done);
-                    }
-                    src.position(done);
-                    long lastReport = 0;
-                    final long total = size;
-                    while (done < size) {
-                        if (cancelRequested) {
-                            throw new IOException("cancelled");
-                        }
-                        long moved = src.transferTo(done, Math.min(8L << 20, size - done), dch);
-                        if (moved <= 0) {
-                            break;
-                        }
-                        done += moved;
-                        long now = System.currentTimeMillis();
-                        if (now - lastReport > 250) {
-                            lastReport = now;
-                            final long d = done;
-                            ui.post(() -> {
-                                bar.setProgress((int) (d * 1000 / total));
-                                status.setText("Copying: " + mb(d) + " of " + mb(total)
-                                        + "  (" + (d * 100 / total) + "%)");
-                            });
-                        }
-                    }
-                    out.flush();
-                    out.getFD().sync();
-                    if (done < size) {
-                        throw new IOException("copied " + mb(done) + " of " + mb(size));
-                    }
+                public long size() {
+                  return length;
                 }
-            } finally {
-                pfd.close();
-            }
+              },
+              target,
+              new PackImporter.Progress() {
+                private long last;
 
-            int magic = 0;
-            try (FileInputStream chk = new FileInputStream(tmp)) {
-                byte[] h = new byte[4];
-                if (chk.read(h) == 4) {
-                    magic = (h[0] & 0xff) | ((h[1] & 0xff) << 8)
-                            | ((h[2] & 0xff) << 16) | ((h[3] & 0xff) << 24);
+                public boolean cancelled() {
+                  return cancelled;
                 }
-            }
-            if (magic != MAGIC_GDPC) {
-                tmp.delete();
-                throw new IOException("this is not a Godot .pck file. Pick UntilThen.pck "
-                        + "from the game folder.");
-            }
-            if (dst.exists() && !dst.delete()) {
-                throw new IOException("could not replace the old pck");
-            }
-            if (!tmp.renameTo(dst)) {
-                throw new IOException("could not save the pck");
-            }
 
-            ui.post(() -> {
-                bar.setProgress(0);
-                status.setText("Installing Android mods…");
-                new Thread(this::installMods).start();
-            });
-        } catch (Throwable t) {
-            final String msg = (t.getMessage() == null) ? t.toString() : t.getMessage();
-            if (cancelRequested) {
-                tmp.delete();
-                cancelRequested = false;
-            }
-            ui.post(() -> {
-                busy = false;
-                bar.setVisibility(View.GONE);
-                status.setText("Error: " + msg);
-                action.setText("Choose another file");
-                action.setOnClickListener(v -> pickPack());
-            });
-        }
-    }
-
-    // ------------------------------------------------------------ russian
-
-    private void askRussian() {
-        if (ruChoiceMade) {
-            return;
-        }
-        ruChoiceMade = true;
-
-        if (!hasAsset(RU_ZIP_ASSET)) {
-            startGame();
-            return;
-        }
-
-        AlertDialog.Builder b = new AlertDialog.Builder(this);
-        b.setTitle("Russian translation");
-        b.setMessage("Embed the Russian translation into the game?\n\n"
-                + "It replaces dialogue, UI and text with Russian.\n"
-                + "The original English data stays in the file, "
-                + "but the game will display Russian.");
-        b.setCancelable(false);
-        b.setPositiveButton("Embed Russian", (d, w) -> {
-            prefs().edit().putInt(KEY_RU, 1).apply();
-            startRuPatch();
+                public void update(long done, long total, boolean verifying) {
+                  long now = System.currentTimeMillis();
+                  if (now - last < 200) return;
+                  last = now;
+                  LauncherActivity.update(
+                      "copy",
+                      (verifying ? "Verifying previous copy: " : "Copying: ")
+                          + (done / 1048576)
+                          + " MB"
+                          + (total > 0 ? " / " + (total / 1048576) + " MB" : ""),
+                      total > 0 ? (int) (done * 1000 / total) : -1);
+                }
+              });
+          if (target.length() < 100L * 1024 * 1024)
+            throw new IOException("The selected PCK is too small for Until Then.");
+          if (hasAsset(context, RU_ZIP_ASSET))
+            update("language", "Choose the language for this imported copy.", -1);
+          else install(context, target, false);
         });
-        b.setNegativeButton("Keep English", (d, w) -> {
-            prefs().edit().putInt(KEY_RU, 0).apply();
-            startGame();
-        });
-        b.show();
-    }
+  }
 
-    private boolean hasRussianPatch() {
-        try {
-            getAssets().open(RU_ZIP_ASSET).close();
-            return true;
-        } catch (Throwable t) {
-            return false;
-        }
-    }
-
-    /** Always applied: Android-only scripts (touch overlay, input, fixes). */
-    private void installMods() {
-        busy = true;
-        cancelRequested = false;
-        try {
-            if (!hasAsset(MOD_ZIP_ASSET)) {
-                ui.post(this::askRussian);
-                return;
-            }
-            File zip = extractAsset(MOD_ZIP_ASSET);
-            int n = patchWith(zip, "Android mods", true);
-            zip.delete();
-            if (n == 0) {
-                throw new IOException("mods do not match this game version");
-            }
-            ui.post(this::askRussian);
-        } catch (Throwable t) {
-            final String msg = (t.getMessage() == null) ? t.toString() : t.getMessage();
-            ui.post(() -> {
-                busy = false;
-                bar.setVisibility(View.GONE);
-                showError("Could not apply Android mods: " + msg);
-                askRussian();
-            });
-        }
-    }
-
-    private boolean hasAsset(String asset) {
-        try {
-            getAssets().open(asset).close();
-            return true;
-        } catch (Throwable t) {
-            return false;
-        }
-    }
-
-    /** Optional: Russian translation data. */
-    private void startRuPatch() {
-        busy = true;
-        bar.setVisibility(View.VISIBLE);
-        bar.setProgress(0);
-        action.setText("Cancel");
-        action.setOnClickListener(v -> cancelRequested = true);
-        status.setText("Preparing translation…");
-
-        new Thread(() -> {
-            try {
-                File zip = extractAsset(RU_ZIP_ASSET);
-                int replaced = patchWith(zip, "Russian translation");
-                zip.delete();
-                if (cancelRequested) {
-                    throw new IOException("cancelled");
-                }
-                if (replaced == 0) {
-                    throw new IOException("the translation files do not match this game version");
-                }
-                ui.post(() -> {
-                    busy = false;
-                    startGame();
-                });
-            } catch (Throwable t) {
-                final String msg = (t.getMessage() == null) ? t.toString() : t.getMessage();
-                ui.post(() -> {
-                    busy = false;
-                    bar.setVisibility(View.GONE);
-                    new AlertDialog.Builder(this)
-                            .setTitle("Could not embed the translation")
-                            .setMessage(msg + "\n\nThe game will start in English.")
-                            .setPositiveButton("OK", (d, w) -> startGame())
-                            .setCancelable(false)
-                            .show();
-                });
-            }
-        }).start();
-    }
-
-    // --------------------------------------------------------------- launch
-
-    /**
-     * The first launch after install blocks the UI thread inside
-     * GodotLib.setup() (native library relocation + reading the 3 GB pack),
-     * which is long enough for Android to raise an ANR dialog.
-     *
-     * Warm the native library and the pack in a background thread first, with
-     * a visible progress screen, so the engine's own setup finishes quickly.
-     */
-    private void warmUpThenStart() {
-        if (launchedGame || busy) {
-            return;
-        }
-        busy = true;
-        cancelRequested = false;
-        status.setText("Preparing engine support files…");
-        bar.setVisibility(View.VISIBLE);
-        bar.setProgress(0);
-        action.setText("Please wait");
-        action.setOnClickListener(null);
-
-        new Thread(() -> {
-            // 1. Native library: primes ELF relocation / page cache.
-            ui.post(() -> {
-                bar.setProgress(50);
-                status.setText("Preparing engine…");
-            });
-            try {
-                System.loadLibrary("godot_android");
-            } catch (Throwable ignored) {
-            }
-
-            // 2. Pack: primes the kernel page cache for the 3 GB archive.
-            File pack = getPackFile();
-            long size = pack.length();
-            if (size > 0) {
-                try (FileInputStream in = new FileInputStream(pack);
-                     FileChannel ch = in.getChannel()) {
-                    java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocateDirect(8 << 20);
-                    long done = 0, lastReport = 0;
-                    while (done < size) {
-                        buf.clear();
-                        int n = ch.read(buf);
-                        if (n <= 0) {
-                            break;
-                        }
-                        done += n;
-                        long now = System.currentTimeMillis();
-                        if (now - lastReport > 200) {
-                            lastReport = now;
-                            final long d = done;
-                            ui.post(() -> {
-                                bar.setProgress(500 + (int) (d * 499 / size));
-                                status.setText("Loading game data… " + (d * 100 / size) + "%");
-                            });
-                        }
-                    }
-                } catch (Throwable ignored) {
-                }
-            }
-
-            ui.post(() -> {
-                bar.setProgress(1000);
-                status.setText("Starting…");
-                busy = false;
-                // Let the window drop focus before the engine blocks the thread.
-                startGame();
-            });
-        }).start();
-    }
-
-    private void startGame() {
-        if (launchedGame) {
-            return;
-        }
-        launchedGame = true;
-        try {
-            Intent gameIntent = new Intent();
-            gameIntent.setClassName(getPackageName(), "com.godot.game.GodotApp");
-            startActivity(gameIntent);
-            overridePendingTransition(0, 0);
-            finish();
-        } catch (Throwable t) {
-            launchedGame = false;
-            showError("Engine launch failed: " + t);
-        }
-    }
-
-    private void showError(String msg) {
+  private void askRussian() {
+    if (languageDialog != null && languageDialog.isShowing()) return;
+    languageDialog =
         new AlertDialog.Builder(this)
-                .setTitle("Error")
-                .setMessage(msg)
-                .setPositiveButton("OK", null)
-                .show();
-    }
+            .setTitle("Russian translation")
+            .setMessage("Apply the optional bundled Russian translation?")
+            .setCancelable(false)
+            .setPositiveButton(
+                "Russian",
+                (d, w) -> {
+                  Context c = app();
+                  File p = part();
+                  work(() -> install(c, p, true));
+                })
+            .setNegativeButton(
+                "Original language",
+                (d, w) -> {
+                  Context c = app();
+                  File p = part();
+                  work(() -> install(c, p, false));
+                })
+            .create();
+    languageDialog.show();
+  }
 
-    private int dp(int v) {
-        return (int) (v * getResources().getDisplayMetrics().density);
+  private static boolean hasAsset(Context c, String name) {
+    try (InputStream in = c.getAssets().open(name)) {
+      return true;
+    } catch (IOException ex) {
+      return false;
     }
+  }
 
-    private String mb(long bytes) {
-        return String.format(java.util.Locale.US, "%.0f MB", bytes / 1048576.0);
+  private static File asset(Context context, String name) throws IOException {
+    File out = new File(context.getCacheDir(), name);
+    try (InputStream in = context.getAssets().open(name);
+        FileOutputStream stream = new FileOutputStream(out)) {
+      byte[] buffer = new byte[65536];
+      int n;
+      while ((n = in.read(buffer)) != -1) {
+        if (cancelled) throw new InterruptedIOException("Installation cancelled.");
+        stream.write(buffer, 0, n);
+      }
+      stream.getFD().sync();
     }
+    return out;
+  }
+
+  private static void install(Context context, File file, boolean russian) throws Exception {
+    update("install", "Checking Android patches…", -1);
+    File mods = asset(context, MOD_ZIP_ASSET), ru = russian ? asset(context, RU_ZIP_ASSET) : null;
+    try {
+      PatchApplier.install(
+          file,
+          mods,
+          ru,
+          new PckPatcher.Progress() {
+            private long last;
+
+            public boolean isCancelled() {
+              return cancelled;
+            }
+
+            public void onProgress(int done, int total, String name) {
+              long now = System.currentTimeMillis();
+              if (now - last < 150 && done != total) return;
+              last = now;
+              update("install", name, done * 1000 / Math.max(1, total));
+            }
+          });
+      File destination = new File(context.getFilesDir(), PCK_NAME);
+      if (!file.equals(destination)) PackFiles.publish(file, destination);
+      if (russian)
+        context
+            .getSharedPreferences("launcher", Context.MODE_PRIVATE)
+            .edit()
+            .putInt("ru_applied", 1)
+            .apply();
+      update("ready", "Game files are ready.", 1000);
+    } finally {
+      mods.delete();
+      if (ru != null) ru.delete();
+    }
+  }
+
+  private boolean supportedDevice() {
+    return Build.VERSION.SDK_INT >= 24
+        && getPackageManager().hasSystemFeature("android.hardware.vulkan.version", 0x400003);
+  }
+
+  private void startGame() {
+    if (launched || running || !phase.equals("ready")) return;
+    if (!supportedDevice()) {
+      update("error", "This build requires Android 7.0+ and Vulkan 1.0 support.", -1);
+      return;
+    }
+    try {
+      launched = true;
+      Intent intent = new Intent();
+      intent.setClassName(getPackageName(), "com.godot.game.GodotApp");
+      startActivity(intent);
+      finish();
+    } catch (Exception ex) {
+      launched = false;
+      update("error", "Engine launch failed: " + ex.getMessage(), -1);
+    }
+  }
 }

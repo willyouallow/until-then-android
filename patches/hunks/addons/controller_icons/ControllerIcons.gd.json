@@ -1,0 +1,1 @@
+{"file":"addons/controller_icons/ControllerIcons.gd","hunks":[{"line":105,"del":1,"ins":["\tif (not Utils.has_controller_input()):"]}]}

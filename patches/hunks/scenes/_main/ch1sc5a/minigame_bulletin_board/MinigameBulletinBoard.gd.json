@@ -1,0 +1,1 @@
+{"file":"scenes/_main/ch1sc5a/minigame_bulletin_board/MinigameBulletinBoard.gd","hunks":[{"line":28,"del":1,"ins":["\t\tUtils.warp_game_cursor(vp.get_visible_rect().size / 2)"]},{"line":82,"del":1,"ins":["\tUtils.warp_game_cursor(to_mouse_pos)"]}]}

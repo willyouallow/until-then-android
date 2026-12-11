@@ -1,0 +1,1 @@
+{"file":"ui/modals/Fb5CommentModal/Fb5CommentModal.gd","hunks":[{"line":157,"del":2,"ins":["\ttween.tween_all_completed.connect(func():","\t\tif focus_on_enter != null and Utils.has_controller_input():","\t\t\tfocus_on_enter.grab_focus()","\t)"]}]}

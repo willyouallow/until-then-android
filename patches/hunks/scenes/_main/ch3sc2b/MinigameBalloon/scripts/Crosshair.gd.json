@@ -1,0 +1,1 @@
+{"file":"scenes/_main/ch3sc2b/MinigameBalloon/scripts/Crosshair.gd","hunks":[{"line":146,"del":1,"ins":["\treturn Utils.has_controller_input()"]}]}

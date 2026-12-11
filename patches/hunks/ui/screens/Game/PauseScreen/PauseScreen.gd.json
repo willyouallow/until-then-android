@@ -1,0 +1,1 @@
+{"file":"ui/screens/Game/PauseScreen/PauseScreen.gd","hunks":[{"line":26,"del":1,"ins":["\t\tif (not Utils.has_controller_input()):"]}]}

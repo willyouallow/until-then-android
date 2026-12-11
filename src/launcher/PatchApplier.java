@@ -1,289 +1,211 @@
 package com.polychroma.untilthen;
 
-import java.io.ByteArrayOutputStream;
-import java.io.IOException;
-import java.io.InputStream;
+import java.io.*;
+import java.nio.channels.*;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipFile;
+import java.util.*;
+import java.util.zip.*;
+import org.json.*;
 
-/**
- * Applies the Android patch set to a user's .pck.
- *
- * The patch bundle contains no game code: only line numbers with the lines this
- * project adds, our own small files (GDExtension manifests), and a binary delta
- * for project.binary. Everything else is read from the user's own archive.
- */
+/** Preflight every required source and result before the first PCK write. */
 public final class PatchApplier {
+  private PatchApplier() {}
 
-    private PatchApplier() {
+  public static File stateFile(File pack) {
+    return new File(pack.getPath() + ".android.json");
+  }
+
+  public static int install(File pack, File bundle, File translation, PckPatcher.Progress progress)
+      throws IOException {
+    try (RandomAccessFile guard = new RandomAccessFile(pack.getPath() + ".lock", "rw");
+        FileLock lock = guard.getChannel().tryLock()) {
+      if (lock == null) throw new IOException("Another installation is running.");
+      File stateFile = stateFile(pack);
+      PckPatcher.recover(pack, stateFile);
+      try (PckPatcher pck = new PckPatcher(pack);
+          ZipFile zip = new ZipFile(bundle)) {
+        JSONObject manifest = json(read(zip, "manifest.json"));
+        if (manifest.getInt("schema") != 1) throw new IOException("Unsupported patch manifest.");
+        String revision = manifest.getString("revision");
+        JSONObject profile = manifest.getJSONObject("profile");
+        if (pck.count != profile.getInt("entry_count")
+            || pck.fileBase != profile.getLong("file_base")) throw unsupported("PCK layout");
+        JSONArray targets = manifest.getJSONArray("targets");
+        if (targets.length() == 0) throw new IOException("Empty patch set.");
+        JSONObject old = stateFile.isFile() ? json(PckPatcher.readFile(stateFile, 16 << 20)) : null;
+        if (old != null && !profile.getString("id").equals(old.optString("profile")))
+          throw unsupported("installation profile");
+        if (translation == null && old != null && revision.equals(old.optString("revision"))) {
+          for (int i = 0; i < targets.length(); i++) {
+            PckPatcher.checkCancelled(progress);
+            String name = targets.getJSONObject(i).getString("path");
+            if (!PckPatcher.sha(pck.readBytes(name))
+                .equals(old.getJSONObject("outputs").getString(name)))
+              throw new IOException("Installed file damaged: " + name);
+            if (progress != null) progress.onProgress(i + 1, targets.length(), name);
+          }
+          return 0;
+        }
+        Map<String, byte[]> changes = new LinkedHashMap<>();
+        if (translation != null) {
+          try (ZipFile ru = new ZipFile(translation)) {
+            Enumeration<? extends ZipEntry> files = ru.entries();
+            long total = 0;
+            while (files.hasMoreElements()) {
+              PckPatcher.checkCancelled(progress);
+              ZipEntry e = files.nextElement();
+              if (e.isDirectory()) continue;
+              String name = "res://" + e.getName().replace('\\', '/');
+              if (!pck.hasEntry(name)) continue;
+              if (e.getSize() < 0
+                  || e.getSize() > 128L * 1024 * 1024
+                  || total + e.getSize() > 128L * 1024 * 1024)
+                throw new IOException("Translation too large.");
+              byte[] bytes;
+              // Allocate the known ZIP size once: a large scene must not cause
+              // ByteArrayOutputStream to double the launcher's peak memory.
+              try (DataInputStream in = new DataInputStream(ru.getInputStream(e))) {
+                bytes = new byte[(int) e.getSize()];
+                in.readFully(bytes);
+                if (in.read() != -1) throw new IOException("Translation size mismatch.");
+              }
+              total += bytes.length;
+              changes.put(name, bytes);
+            }
+          }
+          if (changes.isEmpty()) throw unsupported("translation pack");
+        }
+        JSONObject bases = new JSONObject(), outputs = new JSONObject();
+        Set<String> seen = new HashSet<>();
+        for (int i = 0; i < targets.length(); i++) {
+          PckPatcher.checkCancelled(progress);
+          JSONObject target = targets.getJSONObject(i);
+          String name = target.getString("path");
+          if (!seen.add(name)) throw new IOException("Duplicate patch target.");
+          byte[] current = pck.readBytes(name), base = current;
+          if (old != null && old.getJSONObject("baselines").has(name)) {
+            if (!PckPatcher.sha(current).equals(old.getJSONObject("outputs").getString(name)))
+              throw new IOException("Installed file modified: " + name);
+            base = PckPatcher.unhex(old.getJSONObject("baselines").getString(name));
+          } else if (target.has("legacy_sha256")
+              && target.getString("legacy_sha256").equals(PckPatcher.sha(current)))
+            base = pck.readAt(target.getLong("original_offset"), target.getLong("original_size"));
+          if (changes.containsKey(name)) base = changes.get(name);
+          JSONArray sources = target.getJSONArray("sources");
+          JSONObject source = null;
+          String hash = PckPatcher.sha(base);
+          for (int j = 0; j < sources.length(); j++)
+            if (hash.equals(sources.getJSONObject(j).getString("sha256")))
+              source = sources.getJSONObject(j);
+          if (source == null) throw unsupported(name);
+          String kind = target.getString("kind");
+          byte[] result;
+          if (kind.equals("hunks"))
+            result =
+                applyHunks(
+                        new String(base, StandardCharsets.UTF_8),
+                        json(read(zip, source.getString("patch"))))
+                    .getBytes(StandardCharsets.UTF_8);
+          else if (kind.equals("file")) result = read(zip, source.getString("patch"));
+          else if (kind.equals("binary"))
+            result = applyBinary(base, json(read(zip, source.getString("patch"))));
+          else throw new IOException("Unknown patch kind.");
+          if (!PckPatcher.sha(result).equals(source.getString("result_sha256")))
+            throw new IOException("Invalid patch result: " + name);
+          bases.put(name, PckPatcher.hex(base));
+          outputs.put(name, PckPatcher.sha(result));
+          changes.put(name, result);
+          if (progress != null) progress.onProgress(i + 1, targets.length(), "Checking " + name);
+        }
+        PckPatcher.checkCancelled(progress);
+        JSONObject state =
+            new JSONObject()
+                .put("schema", 1)
+                .put("profile", profile.getString("id"))
+                .put("revision", revision)
+                .put("baselines", bases)
+                .put("outputs", outputs);
+        pck.commit(changes, stateFile, state, progress);
+        return changes.size();
+      } catch (JSONException ex) {
+        throw new IOException("Invalid patch manifest or installation state.", ex);
+      }
+    } catch (OverlappingFileLockException ex) {
+      throw new IOException("Another installation is running.", ex);
     }
+  }
 
-    public static int apply(ZipFile bundle, PckPatcher pck,
-                            PckPatcher.Progress progress) throws IOException {
-        List<ZipEntry> work = new ArrayList<>();
-        java.util.Enumeration<? extends ZipEntry> en = bundle.entries();
-        while (en.hasMoreElements()) {
-            ZipEntry ze = en.nextElement();
-            if (!ze.isDirectory()) {
-                work.add(ze);
-            }
-        }
+  private static IOException unsupported(String detail) {
+    return new IOException(
+        "Unsupported game build ("
+            + detail
+            + "). Select an original UntilThen.pck from a supported PC release.");
+  }
 
-        int done = 0;
-        int total = work.size();
-        for (ZipEntry ze : work) {
-            if (progress != null && progress.isCancelled()) {
-                break;
-            }
-            String name = ze.getName();
-            if (name.startsWith("hunks/") && name.endsWith(".json")) {
-                String target = "res://" + name.substring("hunks/".length(),
-                        name.length() - ".json".length());
-                String original = pck.readText(target);
-                if (original == null) {
-                    continue;
-                }
-                String patched = applyHunks(original, readAll(bundle, ze));
-                pck.replaceEntry(target, patched.getBytes(StandardCharsets.UTF_8));
-                done++;
-            } else if (name.startsWith("files/")) {
-                String target = "res://" + name.substring("files/".length());
-                if (pck.hasEntry(target)) {
-                    pck.replaceEntry(target, readAll(bundle, ze));
-                    done++;
-                }
-            } else if (name.endsWith(".bdelta")) {
-                String target = "res://" + name.substring(0, name.length() - ".bdelta".length());
-                byte[] original = pck.readBytes(target);
-                if (original == null) {
-                    continue;
-                }
-                pck.replaceEntry(target, applyBinary(original,
-                        new String(readAll(bundle, ze), StandardCharsets.UTF_8)));
-                done++;
-            }
-            if (progress != null) {
-                progress.onProgress(done, total, name);
-            }
-        }
-        return done;
+  private static JSONObject json(byte[] data) throws IOException {
+    try {
+      return new JSONObject(new String(data, StandardCharsets.UTF_8));
+    } catch (JSONException ex) {
+      throw new IOException("Invalid JSON patch.", ex);
     }
+  }
 
-    /** Minimal JSON reader for {"hunks":[{"line":N,"del":N,"ins":["..."]}]} */
-    private static String applyHunks(String source, byte[] jsonBytes) throws IOException {
-        String json = new String(jsonBytes, StandardCharsets.UTF_8);
-        List<String> lines = new ArrayList<>();
-        int i = 0;
-        int n = source.length();
-        int start = 0;
-        while (i < n) {
-            char c = source.charAt(i);
-            if (c == '\n') {
-                lines.add(source.substring(start, i));
-                start = i + 1;
-            }
-            i++;
-        }
-        lines.add(source.substring(start));
-
-        int pos = json.indexOf("\"hunks\"");
-        if (pos < 0) {
-            return source;
-        }
-        pos = json.indexOf('[', pos);
-        int depth = 0;
-        int objStart = -1;
-        // Collect hunks, apply from the end to keep indices valid.
-        List<int[]> ranges = new ArrayList<>();
-        List<String[]> inserts = new ArrayList<>();
-
-        while (pos < json.length()) {
-            char c = json.charAt(pos);
-            if (c == '{') {
-                if (depth == 0) {
-                    objStart = pos;
-                }
-                depth++;
-            } else if (c == '}') {
-                depth--;
-                if (depth == 0 && objStart >= 0) {
-                    String obj = json.substring(objStart, pos + 1);
-                    ranges.add(new int[]{
-                            Integer.parseInt(field(obj, "line")),
-                            Integer.parseInt(field(obj, "del"))
-                    });
-                    inserts.add(stringArray(obj));
-                    objStart = -1;
-                }
-            } else if (c == ']' && depth == 0) {
-                break;
-            }
-            pos++;
-        }
-
-        for (int h = ranges.size() - 1; h >= 0; h--) {
-            int line = ranges.get(h)[0];
-            int del = ranges.get(h)[1];
-            if (line < 0 || line > lines.size()) {
-                continue;
-            }
-            int end = Math.min(line + del, lines.size());
-            List<String> repl = new ArrayList<>();
-            java.util.Collections.addAll(repl, inserts.get(h));
-            for (int k = end - 1; k >= line; k--) {
-                lines.remove(k);
-            }
-            lines.addAll(line, repl);
-        }
-
-        StringBuilder sb = new StringBuilder();
-        for (int k = 0; k < lines.size(); k++) {
-            sb.append(lines.get(k));
-            if (k < lines.size() - 1) {
-                sb.append('\n');
-            }
-        }
-        return sb.toString();
+  private static byte[] read(ZipFile zip, String name) throws IOException {
+    ZipEntry e = zip.getEntry(name);
+    if (e == null || e.isDirectory()) throw new IOException("Missing patch: " + name);
+    try (InputStream in = zip.getInputStream(e)) {
+      return PckPatcher.readAll(in, 64 << 20);
     }
+  }
 
-    private static String field(String obj, String key) throws IOException {
-        int k = obj.indexOf("\"" + key + "\"");
-        if (k < 0) {
-            throw new IOException("missing " + key);
-        }
-        int c = obj.indexOf(':', k);
-        int e = c + 1;
-        while (e < obj.length() && (obj.charAt(e) == ' ' || obj.charAt(e) == '\t')) {
-            e++;
-        }
-        int s = e;
-        while (e < obj.length() && (Character.isDigit(obj.charAt(e))
-                || obj.charAt(e) == '-')) {
-            e++;
-        }
-        return obj.substring(s, e);
+  public static String applyHunks(String source, JSONObject patch) throws IOException {
+    try {
+      List<String> lines = new ArrayList<>(Arrays.asList(source.split("\n", -1)));
+      JSONArray hunks = patch.getJSONArray("hunks");
+      int end = 0;
+      for (int i = 0; i < hunks.length(); i++) {
+        JSONObject h = hunks.getJSONObject(i);
+        int line = h.getInt("line"), del = h.getInt("del");
+        if (line < end || del < 0 || line > lines.size() - del)
+          throw new IOException("Invalid/overlapping hunk range.");
+        end = line + del;
+      }
+      for (int i = hunks.length() - 1; i >= 0; i--) {
+        JSONObject h = hunks.getJSONObject(i);
+        int line = h.getInt("line");
+        lines.subList(line, line + h.getInt("del")).clear();
+        JSONArray ins = h.getJSONArray("ins");
+        for (int j = 0; j < ins.length(); j++) lines.add(line + j, ins.getString(j));
+      }
+      StringBuilder out = new StringBuilder();
+      for (int i = 0; i < lines.size(); i++) {
+        if (i > 0) out.append('\n');
+        out.append(lines.get(i));
+      }
+      return out.toString();
+    } catch (JSONException ex) {
+      throw new IOException("Invalid text patch.", ex);
     }
+  }
 
-    private static String[] stringArray(String obj) throws IOException {
-        int k = obj.indexOf("\"ins\"");
-        if (k < 0) {
-            return new String[0];
-        }
-        int open = obj.indexOf('[', k);
-        int close = obj.lastIndexOf(']');
-        if (open < 0 || close < open) {
-            return new String[0];
-        }
-        List<String> out = new ArrayList<>();
-        int i = open + 1;
-        while (i < close) {
-            char c = obj.charAt(i);
-            if (c == '"') {
-                StringBuilder sb = new StringBuilder();
-                i++;
-                while (i < close) {
-                    char d = obj.charAt(i);
-                    if (d == '\\' && i + 1 < close) {
-                        char nx = obj.charAt(i + 1);
-                        switch (nx) {
-                            case 'n': sb.append('\n'); i += 2; continue;
-                            case 't': sb.append('\t'); i += 2; continue;
-                            case 'r': sb.append('\r'); i += 2; continue;
-                            case '"': sb.append('"'); i += 2; continue;
-                            case '\\': sb.append('\\'); i += 2; continue;
-                            case 'u':
-                                sb.append((char) Integer.parseInt(
-                                        obj.substring(i + 2, i + 6), 16));
-                                i += 6;
-                                continue;
-                            default: sb.append(nx); i += 2; continue;
-                        }
-                    }
-                    if (d == '"') {
-                        i++;
-                        break;
-                    }
-                    sb.append(d);
-                    i++;
-                }
-                out.add(sb.toString());
-            } else {
-                i++;
-            }
-        }
-        return out.toArray(new String[0]);
+  public static byte[] applyBinary(byte[] original, JSONObject delta) throws IOException {
+    try {
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      JSONArray ops = delta.getJSONArray("ops");
+      int cursor = 0;
+      for (int i = 0; i < ops.length(); i++) {
+        JSONObject op = ops.getJSONObject(i);
+        int offset = op.getInt("o"), del = op.getInt("d");
+        if (offset < cursor || del < 0 || offset > original.length - del)
+          throw new IOException("Invalid binary delta range.");
+        out.write(original, cursor, offset - cursor);
+        out.write(PckPatcher.unhex(op.getString("i")));
+        cursor = offset + del;
+      }
+      out.write(original, cursor, original.length - cursor);
+      return out.toByteArray();
+    } catch (JSONException ex) {
+      throw new IOException("Invalid binary patch.", ex);
     }
-
-    private static byte[] applyBinary(byte[] original, String delta) throws IOException {
-        java.util.List<int[]> ranges = new ArrayList<>();
-        java.util.List<byte[]> inserts = new ArrayList<>();
-
-        int i = 0;
-        while (true) {
-            int k = delta.indexOf("{\"o\":", i);
-            if (k < 0) {
-                break;
-            }
-            int end = delta.indexOf('}', k);
-            if (end < 0) {
-                break;
-            }
-            String obj = delta.substring(k, end + 1);
-            int o = Integer.parseInt(field(obj, "o"));
-            int d = Integer.parseInt(field(obj, "d"));
-            String hex = hexField(obj);
-            ranges.add(new int[]{o, d});
-            inserts.add(hex == null ? new byte[0] : fromHex(hex));
-            i = end + 1;
-        }
-
-        ByteArrayOutputStream out = new ByteArrayOutputStream(original.length + 1024);
-        int cursor = 0;
-        for (int r = 0; r < ranges.size(); r++) {
-            int o = ranges.get(r)[0];
-            int d = ranges.get(r)[1];
-            if (o > cursor) {
-                out.write(original, cursor, o - cursor);
-            }
-            out.write(inserts.get(r));
-            cursor = Math.min(o + d, original.length);
-        }
-        if (cursor < original.length) {
-            out.write(original, cursor, original.length - cursor);
-        }
-        return out.toByteArray();
-    }
-
-    private static String hexField(String obj) {
-        int k = obj.indexOf("\"i\":\"");
-        if (k < 0) {
-            return null;
-        }
-        int s = k + 5;
-        int e = obj.indexOf('"', s);
-        return e < 0 ? null : obj.substring(s, e);
-    }
-
-    private static byte[] fromHex(String hex) {
-        byte[] out = new byte[hex.length() / 2];
-        for (int i = 0; i < out.length; i++) {
-            out[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
-        }
-        return out;
-    }
-
-    private static byte[] readAll(ZipFile zip, ZipEntry ze) throws IOException {
-        try (InputStream in = zip.getInputStream(ze)) {
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            byte[] buf = new byte[1 << 16];
-            int n;
-            while ((n = in.read(buf)) > 0) {
-                out.write(buf, 0, n);
-            }
-            return out.toByteArray();
-        }
-    }
+  }
 }

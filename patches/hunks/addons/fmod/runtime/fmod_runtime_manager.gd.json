@@ -1,1 +1,1 @@
-{"file":"addons/fmod/runtime/fmod_runtime_manager.gd","hunks":[{"line":16,"del":0,"ins":["\tset_process(false)"]}]}
+{"file":"addons/fmod/runtime/fmod_runtime_manager.gd","hunks":[{"line":189,"del":1,"ins":["\t\t# StudioManager updates the shared FMOD system once per frame."]}]}

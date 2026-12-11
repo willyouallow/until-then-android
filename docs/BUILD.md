@@ -1,96 +1,127 @@
-# Building
+# Building and checking the loader
 
-You need:
+The checked-in APK is the Android engine base. Rebuild its launcher and patch
+bundle with the scripts below. An end user only installs the signed APK and
+selects their original PC PCK; these development steps are not required on their phone.
 
-- Android SDK build-tools (aapt2, d8, zipalign, apksigner)
-- Android SDK platform (android-34)
-- JDK 17
-- A keystore (any; create your own for releases)
+## Tools
 
-The launcher is a single `Activity` plus a `.pck` patcher. No Gradle required.
+- JDK 17 or newer.
+- `android.jar` from Android SDK platform 34.
+- `r8.jar` from Google's R8 distribution (tested: 8.3.37).
+- `apksigner.jar` from Android SDK Build Tools 34.
+- Python 3.10+.
+- For host tests only: `org.json:json:20231013` JAR. Android supplies its own JSON API.
 
-## 1. Prepare the base APK
+Put the three Android JARs in one directory (`SDK_JARS` below). The build uses
+Java classes from the SDK, so Gradle, apktool, aapt and native desktop executables
+are not needed. On Android use an Android-compatible JDK; `tools/java_tools.py`
+invokes it through Android's standard loader. Set `UNTIL_JAVA` or pass `--java`.
+The scripts never download an SDK, JDK, game pack or optional Linux environment.
 
-Use the Godot 4.1 Android export of the game (the one that already contains the
-arm64 `libgodot_android.so` and the GDExtension `.so` modules) as the base:
+## Bundle
 
-```bash
-apktool d -s -o base base.apk
+```sh
+python tools/build_bundle.py
 ```
 
-## 2. Drop in the launcher assets
+This produces a deterministic `patch_bundle.zip` from the exact assets listed
+in `patches/manifest.json`. Obsolete nested `hunks_out` and `files_out` directories
+are excluded. The manifest contains source/result SHA-256 values, required
+archive targets, a compatibility profile and a content-derived revision.
 
-```bash
-cp patch_bundle.zip base/assets/
-cp ru_patch.zip  base/assets/   # optional, see below
+The archive contains patch additions, replacement extension manifests and a
+binary settings delta. It contains no PCK, original game scripts or translation
+assets. Do not zip the entire `patches/` directory recursively.
+
+For overlay development, edit `src/touch/TouchOverlay.gd`, then regenerate its
+hunk and result hash using a locally owned, supported original PCK:
+
+```sh
+python tools/update_overlay.py --pck /path/to/UntilThen.pck
 ```
 
-`patch_bundle.zip` is built from `patches/` and contains **no game code**:
-only line numbers with the lines this project adds, our own GDExtension
-manifests, and a binary delta for `project.binary`. The launcher applies it to
-the user's own `.pck` on first run.
+The helper opens that PCK read-only and writes only the overlay patch and hashes.
+Other gameplay patch changes also require updating the manifest's result hashes.
+The installer's hash checks must not be disabled to accept a changed patch.
 
-Rebuild the bundle after editing `patches/`:
+## APK
 
-```bash
-cd patches && zip -qr ../patch_bundle.zip hunks files project.binary.bdelta
+```sh
+python tools/build_apk.py --tools-dir "$SDK_JARS"   --output build/UntilThen-fixed-unsigned.apk
 ```
 
-`ru_patch.zip` is the optional Russian translation and is **not** committed —
-build it from your own translated files if you want that feature.
+All `src/launcher/*.java` files are compiled. The new DEX replaces the base's
+launcher-only `classes3.dex`. The script verifies that the two engine DEX files,
+resources and other native libraries retain identical bytes, checks APK CRCs and ZIP
+alignment, raises minSdk to 24 and increments versionCode. Use `--version-code 7 --version-name 1.1` to set the release metadata explicitly. The display name must
+have the same encoded length as the base APK (`1.0` → `1.1`). Broad storage
+permissions are removed: import uses Android's document picker.
 
-## 3. Add the launcher
+`tools/native_patches.py` also fixes the supplied ARM64 `libinkcpp.so`: shared
+story globals were reset whenever a new runner was created. This caused the
+chapter 2.5a garbage/hallway softlock and lost interaction counts. A verified
+40-byte instruction replacement marks successful global initialization complete.
+Whole-library SHA-256 checks accept only the known original or already-fixed
+library. Unknown native builds fail. This fix is in the APK, not the PCK bundle;
+updating `patch_bundle.zip` alone cannot fix it.
 
-```bash
-mkdir -p base/smali_classes3
-javac --release 11 -classpath "$ANDROID_JAR" -d out \
-    src/launcher/LauncherActivity.java src/launcher/PckPatcher.java
-d8 --lib "$ANDROID_JAR" --min-api 21 --output dex out/com/polychroma/untilthen/*.class
+The base APK's optional `assets/ru_patch.zip` is excluded by default. Include a
+locally prepared translation only explicitly with `--translation /path/to/ru_patch.zip`.
+Keep it outside Git. This is separate from the Android compatibility patches.
+
+Sign with your own existing release key to preserve compatibility with installed
+versions. The repository does not contain that private key.
+
+```sh
+# Set UNTIL_KS_PASS locally, without committing it or writing it into scripts.
+python tools/build_apk.py --tools-dir "$SDK_JARS"   --keystore /private/path/release.jks --alias untilthen   --output build/UntilThen-Loader.apk
 ```
 
-Put the resulting `classes.dex` into the APK as an extra dex
-(`classes3.dex` when the base already has `classes.dex` and `classes2.dex`).
+Signing is followed by `apksigner verify` and another alignment check. Alignment
+happens before signing, following the [Android guidance](https://developer.android.com/tools/zipalign).
+An unsigned APK cannot be installed. A newly generated key cannot update an APK
+signed by another key. Do not uninstall a user's game to work around that mismatch.
 
-Point the launcher activity at `com.polychroma.untilthen.LauncherActivity` in
-`AndroidManifest.xml` and run it in its own process:
+Use `--test-package` for a disposable `com.polychroma.untiltest` build alongside
+the existing app. It has separate saves and its own imported PCK. The normal
+package remains `com.polychroma.untilthen`.
 
-```xml
-<activity android:name="com.polychroma.untilthen.LauncherActivity"
-          android:process=":launcher"
-          android:exported="true"
-          android:screenOrientation="landscape"
-          android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"/>
+## Checks
+
+```sh
+python tools/run_tests.py --json /path/to/json-20231013.jar
 ```
 
-## 4. Replace the command line
+These execute the production Java installer against synthetic PCKs: strict
+JSON parsing, upgrades, idempotence, preflight failure, cancellation rollback,
+64-bit offsets, unknown-size streams, source changes, interrupted publication,
+and forced JVM termination during append/index/commit. No original game data
+is needed for these tests.
 
-`base/assets/_cl_` is a Godot command-line file: a `uint32` count followed by
-length-prefixed strings. Point `--main-pack` at the app's private storage:
+For optional integration with a supported original PCK:
 
-```python
-import struct
-args = [b"--use_immersive", b"--main-pack",
-        b"/data/user/0/com.polychroma.untilthen/files/UntilThen.pck",
-        b"--rendering-method", b"mobile"]
-out = struct.pack("<I", len(args))
-for a in args:
-    out += struct.pack("<I", len(a)) + a
-open("base/assets/_cl_", "wb").write(out)
+```sh
+python tools/check_real_pack.py --pck /path/to/UntilThen.pck   --json /path/to/json-20231013.jar
 ```
 
-## 5. Build and sign
+It makes a disposable copy under `build/`, installs twice, and independently
+checks SHA-256, MD5, bounds and all 211,483 index entries. It opens the original
+read-only. `--legacy-bundle old.zip` checks migration from the old Android patch
+format; `--translation local.zip` checks the optional translation path.
 
-```bash
-apktool b -o unsigned.apk base
-zipalign -f 4 unsigned.apk aligned.apk
-apksigner sign --ks my.keystore --ks-pass pass:android \
-    --key-pass pass:android --out UntilThen-Loader.apk aligned.apk
+See [TEST_RESULTS.ru.md](TEST_RESULTS.ru.md) for what was actually checked on the
+supplied pack and the limits of those checks. On Android ARM64, test the actual
+Ink library with a synthetic story and optionally the original chapter script:
+
+```sh
+python tools/check_native_ink.py --apk UntilThen-Loader.apk --pck /path/to/UntilThen.pck
 ```
 
-## Notes
+`--original --apk /path/to/old-loader.apk` reproduces the old reset and softlock.
+The test extracts native libraries only under `build/`, opens the PCK read-only,
+and checks shared flags/counters, separate globals and stories without globals.
 
-- `source.properties` / `project.binary` come from the base export; do not edit
-  them.
-- The pck patcher only replaces entries that already exist in the archive and
-  appends new bytes 16-byte aligned, matching Godot's own layout.
-- Release builds should use your own keystore, never the debug one.
+Native engine libraries are not rebuilt; the Ink fix is the only intentional
+native byte change. ZIP alignment alone does not establish support for
+Android devices with 16 KB memory pages.

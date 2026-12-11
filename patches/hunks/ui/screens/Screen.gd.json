@@ -1,0 +1,1 @@
+{"file":"ui/screens/Screen.gd","hunks":[{"line":60,"del":1,"ins":["\t\tif not ((not Utils.has_controller_input()) and disable_focus_enter_on_no_controller):"]}]}

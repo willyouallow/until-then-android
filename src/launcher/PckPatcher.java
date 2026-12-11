@@ -1,253 +1,293 @@
 package com.polychroma.untilthen;
 
-import java.io.File;
-import java.io.IOException;
-import java.io.RandomAccessFile;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
-import java.nio.channels.FileChannel;
+import java.io.*;
+import java.nio.*;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.util.HashMap;
-import java.util.Map;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipFile;
+import java.util.*;
+import org.json.*;
 
-/**
- * In-place patcher for Godot 4 .pck archives.
- *
- * Replaces entries that already exist in the pack: new bytes are appended,
- * 16-byte aligned, and the directory records (offset/size/md5) are rewritten.
- * The directory keeps its size, so paths and header stay valid.
- */
-public class PckPatcher {
+/** Format-2 PCK editor with a durable undo journal. Never adds archive paths. */
+public final class PckPatcher implements Closeable {
+  public interface Progress {
+    void onProgress(int done, int total, String name);
 
-    private static final int ALIGN = 16;
+    boolean isCancelled();
+  }
 
-    public interface Progress {
-        void onProgress(int done, int total, String name);
-        boolean isCancelled();
+  public static final class Entry {
+    public long record, offset, size;
+    public int flags;
+    public byte[] md5;
+  }
+
+  private final RandomAccessFile file;
+  private final File path;
+  private final Map<String, Entry> entries = new HashMap<>();
+  public final long fileBase;
+  public final int count;
+
+  public PckPatcher(File path) throws IOException {
+    this.path = path;
+    file = new RandomAccessFile(path, "rw");
+    try {
+      if (file.length() < 100 || u32() != 0x43504447 || u32() != 2)
+        throw new IOException("Expected a Godot format-2 PCK.");
+      int major = u32(), minor = u32();
+      u32();
+      if (major != 4 || minor != 1 || u32() != 0)
+        throw new IOException("Expected an unencrypted Godot 4.1 PCK.");
+      fileBase = u64();
+      file.skipBytes(64);
+      count = u32();
+      if (count < 1 || count > 1000000 || fileBase < 100 || fileBase > file.length())
+        throw new IOException("Invalid PCK index.");
+      for (int i = 0; i < count; i++) {
+        int n = u32();
+        if (n < 1 || n > 65536) throw new IOException("Invalid PCK path.");
+        byte[] raw = new byte[n];
+        file.readFully(raw);
+        while (n > 0 && raw[n - 1] == 0) n--;
+        String name = new String(raw, 0, n, StandardCharsets.UTF_8);
+        Entry e = new Entry();
+        e.record = file.getFilePointer();
+        e.offset = u64() + fileBase;
+        e.size = u64();
+        e.md5 = new byte[16];
+        file.readFully(e.md5);
+        e.flags = u32();
+        if (e.offset < fileBase || e.size < 0 || e.offset > file.length() - e.size)
+          throw new IOException("Entry outside PCK: " + name);
+        if (entries.put(name, e) != null) throw new IOException("Duplicate PCK entry: " + name);
+      }
+      if (file.getFilePointer() > fileBase) throw new IOException("Overlapping PCK index.");
+    } catch (Throwable ex) {
+      file.close();
+      if (ex instanceof IOException) throw (IOException) ex;
+      throw new IOException("Invalid PCK index.", ex);
     }
+  }
 
-    private static final class Entry {
-        long recPos;
-        long offset;
-        long size;
-        int flags;
+  private int u32() throws IOException {
+    return Integer.reverseBytes(file.readInt());
+  }
+
+  private long u64() throws IOException {
+    return Long.reverseBytes(file.readLong());
+  }
+
+  public boolean hasEntry(String name) {
+    return entries.containsKey(name);
+  }
+
+  public Entry entry(String name) throws IOException {
+    Entry e = entries.get(name);
+    if (e == null) throw new IOException("Required file missing: " + name);
+    if (e.flags != 0) throw new IOException("Encrypted target: " + name);
+    return e;
+  }
+
+  public byte[] readAt(long offset, long size) throws IOException {
+    if (size < 0 || size > 64L * 1024 * 1024 || offset < fileBase || offset > file.length() - size)
+      throw new IOException("Invalid patch target size/offset.");
+    byte[] bytes = new byte[(int) size];
+    file.seek(offset);
+    file.readFully(bytes);
+    return bytes;
+  }
+
+  public byte[] readBytes(String name) throws IOException {
+    Entry e = entry(name);
+    byte[] b = readAt(e.offset, e.size);
+    if (!Arrays.equals(e.md5, digest("MD5", b)))
+      throw new IOException("Damaged game file: " + name);
+    return b;
+  }
+
+  public void commit(
+      Map<String, byte[]> changes, File stateFile, JSONObject state, Progress progress)
+      throws IOException {
+    File journal = journal(path);
+    String id = UUID.randomUUID().toString();
+    try {
+      JSONObject undo = new JSONObject().put("transaction", id).put("length", file.length());
+      undo.put(
+          "state",
+          stateFile.isFile()
+              ? new String(readFile(stateFile, 16 << 20), StandardCharsets.UTF_8)
+              : JSONObject.NULL);
+      JSONArray records = new JSONArray();
+      for (String name : changes.keySet()) {
+        Entry e = entry(name);
+        file.seek(e.record);
+        byte[] b = new byte[36];
+        file.readFully(b);
+        records.put(new JSONObject().put("position", e.record).put("data", hex(b)));
+      }
+      undo.put("records", records);
+      String payload = undo.toString();
+      atomicWrite(
+          journal,
+          new JSONObject()
+              .put("payload", payload)
+              .put("sha256", sha(payload.getBytes(StandardCharsets.UTF_8)))
+              .toString()
+              .getBytes(StandardCharsets.UTF_8));
+      Map<String, byte[]> next = new LinkedHashMap<>();
+      int done = 0;
+      for (Map.Entry<String, byte[]> item : changes.entrySet()) {
+        checkCancelled(progress);
+        byte[] data = item.getValue();
+        long end = file.length(), start = (end + 15) & ~15L;
+        file.seek(end);
+        for (long p = end; p < start; p++) file.write(0);
+        file.write(data);
+        while ((file.getFilePointer() & 15) != 0) file.write(0);
+        ByteBuffer record = ByteBuffer.allocate(36).order(ByteOrder.LITTLE_ENDIAN);
+        record.putLong(start - fileBase).putLong(data.length).put(digest("MD5", data)).putInt(0);
+        next.put(item.getKey(), record.array());
+        if (progress != null) progress.onProgress(++done, changes.size(), item.getKey());
+      }
+      file.getFD().sync();
+      done = 0;
+      for (Map.Entry<String, byte[]> item : next.entrySet()) {
+        checkCancelled(progress);
+        file.seek(entry(item.getKey()).record);
+        file.write(item.getValue());
+        if (progress != null) progress.onProgress(++done, next.size(), "Index " + item.getKey());
+      }
+      file.getFD().sync();
+      state.put("transaction", id);
+      atomicWrite(stateFile, state.toString().getBytes(StandardCharsets.UTF_8));
+      if (progress != null) progress.onProgress(changes.size(), changes.size(), "Installed");
+      if (!journal.delete()) throw new IOException("Cannot finalize patch journal.");
+    } catch (Throwable ex) {
+      try {
+        recover(path, stateFile);
+      } catch (Throwable recovery) {
+        ex.addSuppressed(recovery);
+      }
+      if (ex instanceof IOException) throw (IOException) ex;
+      throw new IOException("Patch transaction failed.", ex);
     }
+  }
 
-    private final RandomAccessFile raf;
-    private final Map<String, Entry> entries = new HashMap<>();
-    private long fileBase;
-
-    public PckPatcher(File pck) throws IOException {
-        raf = new RandomAccessFile(pck, "rw");
-        readIndex();
-    }
-
-    public void close() {
+  public static void recover(File pack, File stateFile) throws IOException {
+    File journal = journal(pack);
+    if (!journal.isFile()) return;
+    try {
+      JSONObject envelope =
+          new JSONObject(new String(readFile(journal, 16 << 20), StandardCharsets.UTF_8));
+      String payload = envelope.getString("payload");
+      if (!sha(payload.getBytes(StandardCharsets.UTF_8)).equals(envelope.getString("sha256")))
+        throw new IOException("Damaged recovery journal; game not started.");
+      JSONObject undo = new JSONObject(payload), current = null;
+      if (stateFile.isFile())
         try {
-            raf.close();
-        } catch (IOException ignored) {
+          current =
+              new JSONObject(new String(readFile(stateFile, 16 << 20), StandardCharsets.UTF_8));
+        } catch (JSONException ignored) {
         }
-    }
-
-    private int u32() throws IOException {
-        byte[] b = new byte[4];
-        raf.readFully(b);
-        return ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN).getInt();
-    }
-
-    private long u64() throws IOException {
-        byte[] b = new byte[8];
-        raf.readFully(b);
-        return ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN).getLong();
-    }
-
-    private void readIndex() throws IOException {
-        raf.seek(0);
-        byte[] magic = new byte[4];
-        raf.readFully(magic);
-        if (magic[0] != 'G' || magic[1] != 'D' || magic[2] != 'P' || magic[3] != 'C') {
-            throw new IOException("это не Godot .pck");
+      boolean committed =
+          current != null && undo.getString("transaction").equals(current.optString("transaction"));
+      if (!committed) {
+        try (RandomAccessFile f = new RandomAccessFile(pack, "rw")) {
+          long length = undo.getLong("length");
+          if (length < 100 || length > f.length())
+            throw new IOException("Invalid recovery length.");
+          JSONArray records = undo.getJSONArray("records");
+          for (int i = 0; i < records.length(); i++) {
+            JSONObject record = records.getJSONObject(i);
+            long pos = record.getLong("position");
+            byte[] bytes = unhex(record.getString("data"));
+            if (pos < 100 || pos > length - 36 || bytes.length != 36)
+              throw new IOException("Invalid recovery record.");
+            f.seek(pos);
+            f.write(bytes);
+          }
+          f.setLength(length);
+          f.getFD().sync();
         }
-        u32(); // version
-        u32(); // major
-        u32(); // minor
-        u32(); // patch
-        u32(); // flags
-        fileBase = u64();
-        raf.skipBytes(64);
-        int count = u32();
-
-        for (int i = 0; i < count; i++) {
-            int plen = u32();
-            byte[] raw = new byte[plen];
-            raf.readFully(raw);
-            int end = raw.length;
-            while (end > 0 && raw[end - 1] == 0) {
-                end--;
-            }
-            String path = new String(raw, 0, end, java.nio.charset.StandardCharsets.UTF_8);
-
-            Entry e = new Entry();
-            e.recPos = raf.getFilePointer();
-            e.offset = u64();
-            e.size = u64();
-            raf.skipBytes(16); // md5, recomputed for replaced files
-            e.flags = u32();
-            entries.put(path, e);
-        }
+        if (undo.isNull("state")) {
+          if (stateFile.exists() && !stateFile.delete())
+            throw new IOException("Cannot restore installation state.");
+        } else atomicWrite(stateFile, undo.getString("state").getBytes(StandardCharsets.UTF_8));
+      }
+      if (!journal.delete()) throw new IOException("Cannot remove recovery journal.");
+    } catch (JSONException ex) {
+      throw new IOException("Invalid recovery journal.", ex);
     }
+  }
 
-    /**
-     * Replaces every file from the zip that exists in the pack.
-     *
-     * @return number of replaced entries
-     */
-    public int patchFromZip(File zipFile, Progress progress) throws IOException {
-        int total;
-        try (ZipFile zip = new ZipFile(zipFile)) {
-            total = zip.size();
-            java.util.Enumeration<? extends ZipEntry> en = zip.entries();
-            java.util.List<ZipEntry> work = new java.util.ArrayList<>();
-            while (en.hasMoreElements()) {
-                ZipEntry ze = en.nextElement();
-                if (!ze.isDirectory()) {
-                    work.add(ze);
-                }
-            }
+  private static File journal(File pack) {
+    return new File(pack.getPath() + ".transaction");
+  }
 
-            FileChannel out = raf.getChannel();
-            long end = out.size();
-            long misalign = end % ALIGN;
-            long pos = misalign == 0 ? end : end + (ALIGN - misalign);
-            if (pos != end) {
-                raf.seek(end);
-                raf.write(new byte[(int) (pos - end)]);
-            }
-
-            MessageDigest md5 = newMd5();
-            byte[] buf = new byte[1 << 20];
-            int done = 0;
-
-            for (ZipEntry ze : work) {
-                if (progress != null && progress.isCancelled()) {
-                    break;
-                }
-                String path = "res://" + ze.getName().replace('\\', '/');
-                Entry target = entries.get(path);
-                if (target == null) {
-                    continue;
-                }
-
-                md5.reset();
-                long written = 0;
-                long start = pos;
-                try (java.io.InputStream in = zip.getInputStream(ze)) {
-                    int n;
-                    while ((n = in.read(buf)) > 0) {
-                        md5.update(buf, 0, n);
-                        raf.seek(pos);
-                        raf.write(buf, 0, n);
-                        pos += n;
-                        written += n;
-                    }
-                }
-                int pad = (int) ((-written) % ALIGN);
-                if (pad < 0) {
-                    pad += ALIGN;
-                }
-                if (pad > 0) {
-                    raf.seek(pos);
-                    raf.write(new byte[pad]);
-                    pos += pad;
-                }
-
-                // rewrite the directory record
-                raf.seek(target.recPos);
-                raf.write(longLE(start - fileBase));
-                raf.write(longLE(written));
-                raf.write(md5.digest());
-                raf.write(intLE(target.flags));
-
-                done++;
-                if (progress != null) {
-                    progress.onProgress(done, work.size(), ze.getName());
-                }
-            }
-            return done;
-        }
+  public static void atomicWrite(File path, byte[] bytes) throws IOException {
+    File tmp = new File(path.getPath() + ".tmp");
+    try (FileOutputStream out = new FileOutputStream(tmp)) {
+      out.write(bytes);
+      out.getFD().sync();
     }
+    if (!tmp.renameTo(path)) throw new IOException("Cannot save " + path.getName());
+  }
 
-    // ------------------------------------------------------------ entry api
-
-    public boolean hasEntry(String path) {
-        return entries.containsKey(path);
+  public static byte[] readFile(File path, int limit) throws IOException {
+    try (InputStream in = new FileInputStream(path)) {
+      return readAll(in, limit);
     }
+  }
 
-    public byte[] readBytes(String path) throws IOException {
-        Entry e = entries.get(path);
-        if (e == null) {
-            return null;
-        }
-        byte[] data = new byte[(int) e.size];
-        raf.seek(fileBase + e.offset);
-        raf.readFully(data);
-        return data;
+  public static byte[] readAll(InputStream in, int limit) throws IOException {
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    byte[] buffer = new byte[65536];
+    int n;
+    while ((n = in.read(buffer)) != -1) {
+      if (out.size() > limit - n) throw new IOException("Patch target too large.");
+      out.write(buffer, 0, n);
     }
+    return out.toByteArray();
+  }
 
-    public String readText(String path) throws IOException {
-        byte[] data = readBytes(path);
-        return data == null ? null
-                : new String(data, java.nio.charset.StandardCharsets.UTF_8);
+  public static void checkCancelled(Progress p) throws InterruptedIOException {
+    if (p != null && p.isCancelled())
+      throw new InterruptedIOException("Installation cancelled; it can be resumed.");
+  }
+
+  public static byte[] digest(String name, byte[] data) throws IOException {
+    try {
+      return MessageDigest.getInstance(name).digest(data);
+    } catch (Exception ex) {
+      throw new IOException(ex);
     }
+  }
 
-    /** Appends data and rewrites the directory record for an existing entry. */
-    public void replaceEntry(String path, byte[] data) throws IOException {
-        Entry target = entries.get(path);
-        if (target == null) {
-            throw new IOException("нет записи в pck: " + path);
-        }
-        FileChannel ch = raf.getChannel();
-        long end = ch.size();
-        long misalign = end % ALIGN;
-        long pos = misalign == 0 ? end : end + (ALIGN - misalign);
-        if (pos != end) {
-            raf.seek(end);
-            raf.write(new byte[(int) (pos - end)]);
-        }
-        raf.seek(pos);
-        raf.write(data);
-        int pad = (int) (((long) data.length % ALIGN == 0)
-                ? 0 : ALIGN - ((long) data.length % ALIGN));
-        if (pad > 0) {
-            raf.seek(pos + data.length);
-            raf.write(new byte[pad]);
-        }
+  public static String sha(byte[] data) throws IOException {
+    return hex(digest("SHA-256", data));
+  }
 
-        byte[] md5 = newMd5().digest(data);
-        raf.seek(target.recPos);
-        raf.write(longLE(pos - fileBase));
-        raf.write(longLE(data.length));
-        raf.write(md5);
-        raf.write(intLE(target.flags));
-        target.offset = pos - fileBase;
-        target.size = data.length;
+  public static String hex(byte[] data) {
+    char[] chars = "0123456789abcdef".toCharArray(), out = new char[data.length * 2];
+    for (int i = 0; i < data.length; i++) {
+      out[i * 2] = chars[(data[i] & 255) >>> 4];
+      out[i * 2 + 1] = chars[data[i] & 15];
     }
+    return new String(out);
+  }
 
-    private MessageDigest newMd5() throws IOException {
-        try {
-            return MessageDigest.getInstance("MD5");
-        } catch (Exception e) {
-            throw new IOException("MD5 недоступен", e);
-        }
+  public static byte[] unhex(String text) throws IOException {
+    if ((text.length() & 1) != 0) throw new IOException("Invalid hex.");
+    byte[] out = new byte[text.length() / 2];
+    for (int i = 0; i < out.length; i++) {
+      int a = Character.digit(text.charAt(i * 2), 16),
+          b = Character.digit(text.charAt(i * 2 + 1), 16);
+      if (a < 0 || b < 0) throw new IOException("Invalid hex.");
+      out[i] = (byte) (a * 16 + b);
     }
+    return out;
+  }
 
-    private static byte[] longLE(long v) {
-        return ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(v).array();
-    }
-
-    private static byte[] intLE(int v) {
-        return ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(v).array();
-    }
+  public void close() throws IOException {
+    file.close();
+  }
 }

@@ -1,0 +1,1 @@
+{"file":"ui/components/FbReactionBar/FbReactionBar.gd","hunks":[{"line":91,"del":1,"ins":["\treturn Utils.has_controller_input()"]}]}
