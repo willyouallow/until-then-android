@@ -1,7 +1,7 @@
 extends SceneTree
 
 var actions := []
-var result := {"mapping": {}, "stuck": {}, "bindings": {}, "zero_strength": [], "deadzones": {}}
+var result := {"mapping": {}, "stuck": {}, "bindings": {}, "zero_strength": [], "deadzones": {}, "empty_slots": []}
 var hud
 
 func _initialize():
@@ -35,6 +35,7 @@ func _run():
 		result.deadzones[action] = cfg.deadzone
 		for event in cfg.events:
 			if event == null:
+				result.empty_slots.append(action)
 				print("Empty slot ", action)
 				continue
 			InputMap.action_add_event(action, event)

@@ -1,4 +1,4 @@
-# Android touch controls in 1.6
+# Android touch controls in 1.7
 
 Open the small sliders button in the upper-left corner of the game. The game
 pauses while the touch settings or layout editor are open. Closing them restores
@@ -40,6 +40,13 @@ automatic/stick/four-direction/horizontal movement, optional dialogue Next,
 manual full-controller or rhythm modes, and a visibility switch. The sliders
 button stays reachable when touch controls are manually hidden.
 
+**D-pad spacing** changes the distance between arrow centers in steps of 5%
+from 100% to 200%. The setting applies to the cross and the horizontal pair.
+Both appear in the live preview. It leaves button size and analog sticks
+unchanged. Newly created and older profiles start at 150% unless a saved
+spacing exists. Select 100% to restore the previous distance. The layout
+keeps the movement group within the safe area, limiting spacing if necessary.
+
 **Move controls** opens a paused preview. Drag movement, action, auxiliary,
 scroll-stick or rhythm groups. Done saves; Cancel restores previous positions;
 Reset positions resets only the previewed mode. Losing focus or resizing ends the current drag. Pending settings writes exclude unconfirmed preview positions. Choose Full controller or Rhythm
@@ -56,6 +63,15 @@ Preferences are saved atomically to `user://touch_controls.cfg`. Old opacity and
 stick preferences migrate. The ZIP backup/import and developer backup helper now
 include this file, in addition to game input bindings in `input.res`. No root is
 required by the APK.
+
+## Настройка крестовины в 1.7
+
+В меню с ползунками под **Размером кнопок** находится **Расстояние между
+стрелками**. На предпросмотре видны крестовина и пара «влево / вправо».
+По умолчанию стрелки раздвинуты до 150%. Прежнее расстояние соответствует
+100%, максимум равен 200%, шаг равен 5%. Значение сохраняется отдельно для
+всех режимов сразу. Размер кнопок и работа аналогового стика не меняются.
+У края экрана группа сдвигается внутрь, чтобы все стрелки оставались доступны.
 
 ## Проверка версии 1.6
 

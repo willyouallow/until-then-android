@@ -2,8 +2,8 @@
 
 English · [Русский](README.ru.md)
 
-**Local build 1.6 (versionCode 12)** uses the same package and signing
-certificate as versions 1.1–1.5. Save your progress and export a ZIP backup
+**Local build 1.7 (versionCode 13)** uses the same package and signing
+certificate as versions 1.1–1.6. Save your progress and export a ZIP backup
 before updating in place. The launcher checks the existing import on startup.
 Version 1.0 uses a separate package. See [migration instructions](docs/MIGRATION.md).
 
@@ -65,6 +65,10 @@ New installations use a fixed controller. The top-left sliders button opens
 [layout settings](docs/TOUCH_CONTROLS.md) for adaptive controls, rhythm pads,
 mirroring, opacity and placement. Upgrades keep your saved profile. Hold A to
 type in chat and press again to send. The right stick moves the virtual cursor.
+
+Use **D-pad spacing** to move the arrows apart without changing their size.
+The default is 150%. Choose 100% for the previous spacing or up to 200% for
+a wider layout.
 
 Game-phone cleanup and FMOD volume/pause/listener synchronization have been fixed.
 See [test results](docs/TEST_RESULTS.ru.md) for actual checks and remaining limits.

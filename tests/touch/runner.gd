@@ -81,6 +81,36 @@ func layout(mode: String):
 	hud.context = mode
 	hud._rebuild_layout()
 
+func check_spacing():
+	var previous_scale: float = hud.control_scale
+	var previous_spacing: float = hud.dpad_spacing
+	var previous_positions: Dictionary = hud.positions.duplicate(true)
+	for mode in ["full", "explore"]:
+		for mirrored in [false, true]:
+			hud.left_handed = mirrored
+			for scale_factor in [0.75, 1.4]:
+				hud.control_scale = scale_factor
+				hud.positions[mode + "/move"] = Vector2(0, 1)
+				hud.dpad_spacing = 1.0
+				layout(mode)
+				var button_size: Vector2 = hud.buttons.d_left.size
+				var distance: float = hud.buttons.d_left.center.distance_to(hud.buttons.d_right.center)
+				hud.dpad_spacing = 2.0
+				hud._rebuild_layout()
+				var spaced: float = hud.buttons.d_left.center.distance_to(hud.buttons.d_right.center)
+				check(is_equal_approx(spaced, distance * 2.0), "Spacing doubles center distance for " + mode)
+				check(hud.buttons.d_left.size == button_size, "Spacing does not resize buttons")
+				var bounds: Rect2 = hud._group_bounds("move")
+				check(hud.safe_rect.grow(0.1).encloses(bounds), "Widest movement layout at the screen edge")
+				check(hud._hit_button(bounds.get_center()).is_empty(), "Neutral gap has no button")
+				for id in ["d_left","d_right","d_up","d_down"]:
+					if hud.buttons.has(id):
+						check(hud._hit_button(hud.buttons[id].center) == id, "Touch follows " + id)
+	hud.left_handed = false
+	hud.positions = previous_positions
+	hud.control_scale = previous_scale
+	hud.dpad_spacing = previous_spacing
+
 func _run():
 	game = root.get_node("Game")
 	utils = root.get_node("Utils")
@@ -311,6 +341,7 @@ func _run():
 	for dimensions in [Vector2i(800,480), Vector2i(1280,720), Vector2i(1920,720)]:
 		root.size = dimensions
 		await process_frame
+		check_spacing()
 		for scale_factor in [0.75,1.0,1.4]:
 			hud.control_scale = scale_factor
 			for mode in ["explore","full","rhythm","phone"]:
@@ -329,14 +360,17 @@ func _run():
 	hud.left_handed = false
 	hud.base_alpha = 0.27
 	hud.control_scale = 1.15
+	hud.dpad_spacing = 1.85
 	hud.positions = {"explore/action": Vector2(0.8,0.7)}
 	hud._save_prefs()
 	hud.base_alpha = 0.8
 	hud.control_scale = 0.8
+	hud.dpad_spacing = 1.0
 	hud.positions.clear()
 	hud.layout_profile = 0
 	hud._load_prefs()
 	check(is_equal_approx(hud.base_alpha, 0.27) and is_equal_approx(hud.control_scale, 1.15), "Preferences survive reload")
+	check(is_equal_approx(hud.dpad_spacing, 1.85), "D-pad spacing persists")
 	check(hud.layout_profile == 0, "Adaptive preference survives an upgrade")
 	check(hud.positions.get("explore/action") == Vector2(0.8,0.7), "Normalized positions survive reload")
 	var cfg := ConfigFile.new()
@@ -345,12 +379,15 @@ func _run():
 	cfg.save(hud.CFG_PATH)
 	hud._load_prefs()
 	check(is_equal_approx(hud.base_alpha,0.24) and hud.movement_style == 1, "Old opacity/stick preferences migrate")
+	check(is_equal_approx(hud.dpad_spacing, 1.5), "Old settings use the new default spacing")
+	cfg.set_value("touch", "dpad_spacing", 10.0)
 	cfg.set_value("touch", "opacity", "invalid")
 	cfg.set_value("touch", "scale", 9.0)
 	cfg.set_value("touch", "positions", {"bad": "invalid", "explore/action": Vector2(9,-9)})
 	cfg.save(hud.CFG_PATH)
 	hud._load_prefs()
 	check(is_equal_approx(hud.base_alpha,0.48) and is_equal_approx(hud.control_scale,1.4), "Malformed preferences use bounded defaults")
+	check(is_equal_approx(hud.dpad_spacing, 2.0), "Spacing value is bounded")
 	check(hud.positions["explore/action"] == Vector2(1,0), "Stored positions are clamped")
 	hud.positions.clear()
 	hud.layout_profile = 0
@@ -360,6 +397,15 @@ func _run():
 	game.paused = false
 	hud._open_settings()
 	check(game.paused and hud._panel.visible, "Settings pause gameplay")
+	var spacing = hud._panel.find_child("DpadSpacing", true, false)
+	check(spacing is HSlider and hud._spacing_preview.visible, "Spacing and preview are available in settings")
+	spacing.value = 1.25
+	check(is_equal_approx(hud.dpad_spacing, 1.25) and is_equal_approx(hud.control_scale, 1.0), "Slider changes spacing independently")
+	await process_frame
+	hud._reset_settings()
+	check(is_equal_approx(hud.dpad_spacing, 1.5), "Reset restores comfortable spacing")
+	hud._change_profile(0)
+	hud.context = "explore"
 	hud._start_edit()
 	var before: Vector2 = hud._group_bounds("action").get_center()
 	hud._begin_drag(6, before, "primary")

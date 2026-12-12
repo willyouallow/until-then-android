@@ -314,9 +314,12 @@ def finish(pack, entries, folder, engine, controls, integrity, ink):
           'route issues:',len(result['route_errors']), 'minigame resources:',len(result['minigame_resources']))
     print('Bad MD5:',len(integrity['bad_md5']), 'Ink failures:',len(ink['failed']) if ink else 'skipped',
           'unresolved refs:',sum(len(v['targets']) for v in result['missing'].values()),
-          'nonzero after release:',len(controls['stuck']))
+          'nonzero after release:',len(controls['stuck']),
+          'pressed at zero:',len(controls['zero_strength']), 'empty bindings:',len(controls['empty_slots']))
     print('Report:', folder/'audit.json')
-    if result['route_errors'] or integrity['bad_md5'] or controls['stuck'] or (ink and ink['failed']):
+    if (result['route_errors'] or result['missing'] or integrity['bad_md5'] or
+            controls['stuck'] or controls['zero_strength'] or controls['empty_slots'] or
+            (ink and ink['failed'])):
         raise SystemExit(1)
 
 

@@ -25,7 +25,14 @@ class TouchOverlayControl extends Control:
 
 	var ui_visible := true
 	var base_alpha := 0.48
+	const DEFAULT_SPACING := 1.50
+	const CROSS_RADIUS := 62.0
+	const ROCKER_RADIUS := 54.0
+	const CROSS_SIZE := Vector2(74, 74)
+	const ROCKER_SIZE := Vector2(102, 80)
 	var control_scale := 1.0
+	var dpad_spacing := DEFAULT_SPACING
+	var _spacing_preview: Control
 	var left_handed := false
 	var movement_style := 0 # Auto, stick, four directions, horizontal rocker.
 	var layout_profile := 1 # 0 adaptive, 1 fixed gamepad, 2 rhythm.
@@ -126,6 +133,7 @@ class TouchOverlayControl extends Control:
 		var old_idx := int(_number(cfg.get_value("touch", "opacity_idx", 0), 0, 0, 2))
 		base_alpha = _number(cfg.get_value("touch", "opacity", old_levels[old_idx]), 0.48, 0.15, 0.90)
 		control_scale = _number(cfg.get_value("touch", "scale", 1.0), 1.0, 0.75, 1.40)
+		dpad_spacing = _number(cfg.get_value("touch", "dpad_spacing", DEFAULT_SPACING), DEFAULT_SPACING, 1.0, 2.0)
 		left_handed = cfg.get_value("touch", "left_handed", false) == true
 		movement_style = int(_number(cfg.get_value("touch", "movement", 0), 0, 0, 3))
 		# Migrate the old explicit analog-stick preference without losing it.
@@ -142,10 +150,11 @@ class TouchOverlayControl extends Control:
 
 	func _save_prefs():
 		var cfg := ConfigFile.new()
-		cfg.set_value("touch", "version", 4)
+		cfg.set_value("touch", "version", 5)
 		cfg.set_value("touch", "visible", ui_visible)
 		cfg.set_value("touch", "opacity", base_alpha)
 		cfg.set_value("touch", "scale", control_scale)
+		cfg.set_value("touch", "dpad_spacing", dpad_spacing)
 		cfg.set_value("touch", "left_handed", left_handed)
 		cfg.set_value("touch", "movement", movement_style)
 		cfg.set_value("touch", "profile", layout_profile)
@@ -158,6 +167,8 @@ class TouchOverlayControl extends Control:
 
 	func _prefs_changed():
 		_prefs_timer = 0.4
+		if is_instance_valid(_spacing_preview):
+			_spacing_preview.queue_redraw()
 		_rebuild_layout()
 
 	func _on_node_added(node: Node):
@@ -527,9 +538,23 @@ class TouchOverlayControl extends Control:
 		# Vector2.min/max are unavailable in the shipped Godot 4.1.4 runtime.
 		return Vector2(clampf(center.x, minf(low.x, high.x), maxf(low.x, high.x)), clampf(center.y, minf(low.y, high.y), maxf(low.y, high.y)))
 
+	func _uses_rocker() -> bool:
+		return _layout_context() == "explore" and (movement_style == 3 or (movement_style == 0 and not vertical_movement))
+
+	func _dpad_radius(rocker: bool) -> float:
+		var s := unit * control_scale
+		var radius := (ROCKER_RADIUS if rocker else CROSS_RADIUS) * dpad_spacing * s
+		var limit := safe_rect.size.x * 0.5 - ROCKER_SIZE.x * s * 0.5 if rocker else minf(safe_rect.size.x, safe_rect.size.y) * 0.5 - CROSS_SIZE.x * s * 0.5
+		return clampf(radius, 0.0, maxf(0.0, limit))
+
 	func _get_lstick_home() -> Vector2:
-		var radius := 104.0 * unit * control_scale
-		return _group_center("move", Vector2(0.12, 0.78), Vector2.ONE * radius)
+		var s := unit * control_scale
+		var extent := Vector2.ONE * 104.0 * s
+		if not _stick_enabled():
+			var rocker := _uses_rocker()
+			var radius := _dpad_radius(rocker)
+			extent = Vector2(radius, 0) + ROCKER_SIZE * s * 0.5 if rocker else Vector2.ONE * radius + CROSS_SIZE * s * 0.5
+		return _group_center("move", Vector2(0.12, 0.78), extent)
 
 	func _get_rstick_home() -> Vector2:
 		return _group_center("cursor", Vector2(0.72, 0.85), Vector2.ONE * 60.0 * unit * control_scale)
@@ -599,18 +624,19 @@ class TouchOverlayControl extends Control:
 			for i in range(4):
 				_add_button("r_" + arrows[i], "rhythm", center + Vector2((i - 1.5) * (lane_w + 12.0 * u), 0), Vector2(lane_w, row_size.y), "", joys[i], "", arrows[i], "rhythm")
 		elif mode in ["explore", "full"]:
-			var home := _get_lstick_home()
 			if not _stick_enabled():
-				var rocker := mode == "explore" and (movement_style == 3 or (movement_style == 0 and not vertical_movement))
+				var home := _get_lstick_home()
+				var rocker := _uses_rocker()
+				var radius := _dpad_radius(rocker)
 				if rocker:
-					_add_button("d_left", "move", home + Vector2(-54, 0) * s, Vector2(102, 80) * s, "", JOY_BUTTON_DPAD_LEFT, "move_left", "left", "move")
-					_add_button("d_right", "move", home + Vector2(54, 0) * s, Vector2(102, 80) * s, "", JOY_BUTTON_DPAD_RIGHT, "move_right", "right", "move")
+					_add_button("d_left", "move", home + Vector2.LEFT * radius, ROCKER_SIZE * s, "", JOY_BUTTON_DPAD_LEFT, "move_left", "left", "move")
+					_add_button("d_right", "move", home + Vector2.RIGHT * radius, ROCKER_SIZE * s, "", JOY_BUTTON_DPAD_RIGHT, "move_right", "right", "move")
 				else:
 					var dirs := ["up", "down", "left", "right"]
-					var offsets := [Vector2(0,-62), Vector2(0,62), Vector2(-62,0), Vector2(62,0)]
+					var offsets := [Vector2.UP, Vector2.DOWN, Vector2.LEFT, Vector2.RIGHT]
 					var joys := [JOY_BUTTON_DPAD_UP, JOY_BUTTON_DPAD_DOWN, JOY_BUTTON_DPAD_LEFT, JOY_BUTTON_DPAD_RIGHT]
 					for i in range(4):
-						_add_button("d_" + dirs[i], "move", home + offsets[i] * s, Vector2(74,74) * s, "", joys[i], "move_" + dirs[i], dirs[i], "move")
+						_add_button("d_" + dirs[i], "move", home + offsets[i] * radius, CROSS_SIZE * s, "", joys[i], "move_" + dirs[i], dirs[i], "move")
 			if mode == "explore":
 				var center := _group_center("action", Vector2(0.88, 0.81), Vector2(130, 48) * s)
 				_add_button("primary", "action", center, Vector2(250, 88) * s, _primary_text if not _primary_text.is_empty() else _t("Interact", "Действие"), -1, "interact")
@@ -1231,6 +1257,7 @@ class TouchOverlayControl extends Control:
 		if is_instance_valid(_panel):
 			_panel.queue_free()
 		_panel = null
+		_spacing_preview = null
 		_settings_scroll = null
 		_save_prefs()
 		FocusManager.pop_focus("android_touch_settings")
@@ -1295,6 +1322,27 @@ class TouchOverlayControl extends Control:
 			callback.call(value)
 		)
 		box.add_child(slider)
+		return slider
+
+	func _draw_spacing_preview():
+		var preview := _spacing_preview
+		if not is_instance_valid(preview):
+			return
+		var s := minf(preview.size.y / 470.0, preview.size.x / 980.0) * control_scale
+		for rocker in [false, true]:
+			var center := preview.size * Vector2(0.75 if rocker else 0.25, 0.5)
+			var radius := (ROCKER_RADIUS if rocker else CROSS_RADIUS) * dpad_spacing * s
+			var dims := (ROCKER_SIZE if rocker else CROSS_SIZE) * s
+			for dir in [Vector2.LEFT, Vector2.RIGHT, Vector2.UP, Vector2.DOWN]:
+				if rocker and dir.y != 0:
+					continue
+				var at: Vector2 = center + dir * radius
+				var rect := Rect2(at - dims * 0.5, dims)
+				preview.draw_rect(rect, Color(ACCENT, 0.2))
+				preview.draw_rect(rect, Color(ACCENT, 0.8), false, maxf(1, unit))
+				var tip: Vector2 = dir * 12.0 * s
+				var side := tip.orthogonal() * 1.4
+				preview.draw_polyline(PackedVector2Array([at - tip + side, at + tip, at - tip - side]), INK, maxf(1.5, 6 * s), true)
 
 	func _option(box: VBoxContainer, title: String, items: Array, current: int, callback: Callable):
 		box.add_child(_panel_label(title))
@@ -1347,6 +1395,13 @@ class TouchOverlayControl extends Control:
 		box.add_child(hint)
 		_slider(box, _t("Opacity", "Непрозрачность"), 0.15, 0.90, 0.01, base_alpha, func(value): base_alpha = value; _prefs_changed())
 		_slider(box, _t("Button size", "Размер кнопок"), 0.75, 1.40, 0.05, control_scale, func(value): control_scale = value; _prefs_changed())
+		var spacing_slider = _slider(box, _t("D-pad spacing", "Расстояние между стрелками"), 1.0, 2.0, 0.05, dpad_spacing, func(value): dpad_spacing = value; _prefs_changed())
+		spacing_slider.name = "DpadSpacing"
+		_spacing_preview = Control.new()
+		_spacing_preview.custom_minimum_size.y = 148 * unit
+		_spacing_preview.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		_spacing_preview.draw.connect(_draw_spacing_preview)
+		box.add_child(_spacing_preview)
 		_option(box, _t("Layout", "Режим управления"), [_t("Adaptive", "Адаптивный"), _t("Full controller", "Полный контроллер"), _t("Four rhythm pads", "Четыре ритм-кнопки")], layout_profile, _change_profile)
 		_option(box, _t("Movement", "Движение"), [_t("Automatic", "Автоматически"), _t("Analog stick", "Аналоговый стик"), _t("Four directions", "Четыре направления"), _t("Left / right", "Влево / вправо")], movement_style, func(value): movement_style = value; _prefs_changed())
 		_check(box, _t("Left-handed layout", "Управление для левши"), left_handed, func(value): left_handed = value; _prefs_changed())
@@ -1367,6 +1422,7 @@ class TouchOverlayControl extends Control:
 	func _reset_settings():
 		base_alpha = 0.48
 		control_scale = 1.0
+		dpad_spacing = DEFAULT_SPACING
 		movement_style = 0
 		layout_profile = 1
 		left_handed = false

@@ -1,0 +1,1 @@
+{"file":"ui/components/Game/MainPage/MainPage.gd","hunks":[{"line":48,"del":1,"ins":["\tif status and ResourceLoader.exists(\"res://modules/extras/ExtrasPage/ExtrasPage.tscn\"):"]}]}

@@ -1,0 +1,1 @@
+{"file":"scenes/_main/ch6sc1a/RpgMinigame/LomMark.tscn","hunks":[{"line":0,"del":1,"ins":["[gd_scene load_steps=7 format=3 uid=\"uid://cp6bm7nglab1n\"]"]},{"line":5,"del":1,"ins":["[ext_resource type=\"Texture2D\" path=\"res://scenes/_main/ch6sc1a/RpgMinigame/assets/Mark/beam_partb_m.png\" id=\"4\"]"]},{"line":7,"del":1,"ins":[]},{"line":20,"del":1,"ins":[]}]}

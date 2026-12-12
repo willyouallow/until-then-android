@@ -48,7 +48,7 @@ The installer's hash checks must not be disabled to accept a changed patch.
 ## APK
 
 ```sh
-python tools/build_apk.py --tools-dir "$SDK_JARS" --version-code 12 --version-name 1.6 --output build/UntilThen-fixed-unsigned.apk
+python tools/build_apk.py --tools-dir "$SDK_JARS" --version-code 13 --version-name 1.7 --output build/UntilThen-fixed-unsigned.apk
 ```
 
 The default release application ID is `com.polychroma.untilport`. It is separate
@@ -56,8 +56,8 @@ from v1.0.0 (`com.polychroma.untilthen`) because its old signing key is unavaila
 All `src/launcher/*.java` files are compiled. The new DEX replaces the base's
 launcher-only `classes3.dex`. The script verifies that the two engine DEX files,
 resources and other native libraries retain identical bytes, checks APK CRCs and ZIP
-alignment, raises minSdk to 24 and increments versionCode. Use `--version-code 12 --version-name 1.6` to reproduce the local 1.6 metadata. For a subsequent release choose a higher code and update the version name. The display name must
-have the same encoded length as the base APK (`1.6` → `1.7`). Broad storage
+alignment, raises minSdk to 24 and increments versionCode. Use `--version-code 13 --version-name 1.7` to reproduce the local 1.7 metadata. For a subsequent release choose a higher code and update the version name. The display name must
+have the same encoded length as the base APK (`1.7` → `1.8`). Broad storage
 permissions are removed: import uses Android's document picker.
 
 `tools/native_patches.py` also fixes the supplied ARM64 `libinkcpp.so`: shared
@@ -82,7 +82,7 @@ Published v1.1.0 signing certificate SHA-256:
 
 ```sh
 # Set UNTIL_KS_PASS locally, without committing it or writing it into scripts.
-python tools/build_apk.py --tools-dir "$SDK_JARS" --version-code 12 --version-name 1.6 --keystore /private/path/release-v2.p12 --alias untilthen --output build/UntilThen-Loader.apk
+python tools/build_apk.py --tools-dir "$SDK_JARS" --version-code 13 --version-name 1.7 --keystore /private/path/release-v2.p12 --alias untilthen --output build/UntilThen-Loader.apk
 ```
 
 Signing is followed by `apksigner verify` and another alignment check. Alignment
@@ -166,7 +166,7 @@ coverage and the difference between headless checks and installed-game testing.
 Touch preferences (`touch_controls.cfg`) are included in ZIP backups.
 
 
-## Release checks for 1.6
+## Release checks for 1.7
 
 Run the Java suite first. Test the original PCK and upgrades from prior
 schema-1 bundles on the same disposable copy. Repeat `--upgrade-from` as needed.
@@ -176,6 +176,7 @@ python tools/check_real_pack.py --pck "$PCK" --json "$JSON_JAR" --upgrade-from "
 python tools/check_scripts.py --pck build/real-test.pck
 python tools/check_touch.py --godot "$GODOT" --patched-pck build/real-test.pck
 python tools/check_native_ink.py --require-fixed --apk UntilThen-Loader.apk --pck "$PCK"
+python tools/check_playability.py --patched-pck build/real-test.pck --godot "$GODOT" --native-apk UntilThen-Loader.apk
 ```
 
 The optional grammar check uses gdtoolkit and lark. The Ink check requires
