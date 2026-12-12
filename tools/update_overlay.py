@@ -41,7 +41,9 @@ def main():
     patch_path.write_text(json.dumps({'file': 'InputLoader.gd', 'hunks': hunks}, separators=(',', ':')) + '\n')
     source['result_sha256'] = hashlib.sha256(result.encode()).hexdigest()
     manifest_path.write_text(json.dumps(manifest, separators=(',', ':')) + '\n')
-    build(ROOT / 'patch_bundle.zip')
+    built = build(ROOT / 'patch_bundle.zip')
+    manifest['revision'] = built['revision']
+    manifest_path.write_text(json.dumps(manifest, separators=(',', ':')) + '\n')
 
 if __name__ == '__main__':
     main()

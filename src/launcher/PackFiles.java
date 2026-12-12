@@ -2,6 +2,7 @@ package com.polychroma.untilthen;
 
 import java.io.*;
 import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
 import java.util.Iterator;
 import org.json.*;
 
@@ -59,11 +60,12 @@ public final class PackFiles {
 
   private static void verify(File pack, JSONObject state) throws IOException, JSONException {
     if (!pack.isFile()) throw new IOException("Imported pack is missing.");
-    try (PckPatcher pck = new PckPatcher(pack)) {
-      JSONObject outputs = state.getJSONObject("outputs");
-      Iterator<String> names = outputs.keys();
-      while (names.hasNext()) {
-        String name = names.next();
+    JSONObject outputs = state.getJSONObject("outputs");
+    HashSet<String> targets = new HashSet<>();
+    Iterator<String> names = outputs.keys();
+    while (names.hasNext()) targets.add(names.next());
+    try (PckPatcher pck = new PckPatcher(pack, targets)) {
+      for (String name : targets) {
         if (!PckPatcher.sha(pck.readBytes(name)).equals(outputs.getString(name)))
           throw new IOException("Imported pack verification failed: " + name);
       }

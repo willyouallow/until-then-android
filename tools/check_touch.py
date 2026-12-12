@@ -2,14 +2,12 @@
 """Run the production touch overlay in an isolated Godot project.
 
 Uses a native Godot executable supplied by the developer, with --headless.
-No original game content, Android permissions or installed game data is used.
+Optional --patched-pck adds local game handlers only in the temporary project.
 """
-import argparse, hashlib, os, pathlib, shutil, struct, subprocess
+import argparse, hashlib, json, os, pathlib, shutil, struct, subprocess, tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
-def prepare_project():
-    project = ROOT / 'build/touch-tests'
-    project.mkdir(parents=True, exist_ok=True)
+def prepare_project(project):
     shutil.copyfile(ROOT / 'src/touch/TouchOverlay.gd', project / 'TouchOverlay.gd')
     shutil.copyfile(ROOT / 'tests/touch/runner.gd', project / 'runner.gd')
     (project / 'project.godot').write_text('''config_version=5
@@ -29,6 +27,8 @@ FocusManager="*res://FocusManager.gd"
 Service="*res://Service.gd"
 ''')
     (project / 'Game.gd').write_text('''extends Node
+signal will_change_scene()
+var config = {"cursor_sensitivity": 1.0}
 var paused: bool:
  set(value): get_tree().paused = value
  get: return get_tree().paused
@@ -39,6 +39,12 @@ var was_scene_completed = false
     (project / 'Utils.gd').write_text('''extends Node
 const TOUCH_INPUT_DEVICE = 15
 var is_phone_active = false
+var pointer_events = []
+var touch_cursor_visible := false
+func get_game_cursor_position(): return get_viewport().get_mouse_position()
+func parse_pointer_click(event): pointer_events.append(event)
+func note_real_pointer(_position): touch_cursor_visible = false
+func reset_game_cursor(): touch_cursor_visible = false
 ''')
     (project / 'FocusManager.gd').write_text('''extends Node
 var stack = ["main"]
@@ -50,7 +56,64 @@ func is_focus_universal(): return stack.front() == "main"
 var registry = {}
 func of(value): return registry.get(value)
 ''')
+    tvm = project / 'scenes/_main/ch1sc1c/TvmScreen.gd'
+    tvm.parent.mkdir(parents=True, exist_ok=True)
+    tvm.write_text('extends Control\n')
+    (project / 'HeadlessOverlay.gd').write_text('''extends "res://TouchOverlay.gd".TouchOverlayControl
+func _dispatch_event(event: InputEvent):
+    super._dispatch_event(event)
+    Input.flush_buffered_events()
+    get_viewport().push_input(event)
+''')
     return project
+
+
+def prepare_minigames(project, pack):
+    """Use only local, patched code. These fixtures never enter the probe or APK."""
+    from check_real_pack import index
+    _, entries = index(pack)
+    manifest = json.loads((ROOT / 'patches/manifest.json').read_text())
+    hashes = {t['path']: {v['result_sha256'] for v in t['sources']} for t in manifest['targets']}
+
+    def read(name):
+        key = 'res://' + name
+        _, offset, size, md5 = entries[key]
+        with pack.open('rb') as stream:
+            stream.seek(offset)
+            data = stream.read(size)
+        if hashlib.md5(data).digest() != md5 or (key in hashes and hashlib.sha256(data).hexdigest() not in hashes[key]):
+            raise ValueError('Expected the current patched PCK for ' + name)
+        return data.decode()
+
+    def fixture(name, source):
+        path = project / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source)
+
+    for name in ['scenes/karaoke/InputHandler.gd', 'utils/RhythmGameConstants.gd']:
+        name = 'modules/rhythm-minigame/' + name
+        fixture(name, read(name))
+    utils = read('Utils.gd')
+    fixture('regression/Cursor.gd', 'extends Node\nvar joy_deadzone = 0.18\nvar joy_exponent = 1.0\n' +
+            utils[utils.index('func get_cursor_input'):utils.index('const TOUCH_INPUT_DEVICE')])
+    # Force just the platform predicate in the local fixture on desktop Godot.
+    position = utils[utils.index('const TOUCH_INPUT_DEVICE'):].replace('OS.get_name()', '"Android"')
+    fixture('regression/CursorPosition.gd', 'extends Node\n' + position)
+    for name, path in [('TVM', 'scenes/_main/ch1sc1c/TvmScreen.gd'),
+                       ('Bulletin', 'scenes/_main/ch1sc5a/minigame_bulletin_board/MinigameBulletinBoard.gd'),
+                       ('Pointer', 'ui/components/Pointer/Pointer.gd')]:
+        code = read(path)
+        start = code.index('func _emulate_mouse(')
+        fixture('regression/' + name + '.gd', 'extends Node\n' + code[start:code.index('\nfunc ', start)])
+    board = read('scenes/_main/ch4sc1b/MinigameLabBoard/MinigameLabBoard.gd')
+    fixture('regression/Board.gd', '''extends Node
+var focus = {"active": true}
+var _transitioning := false
+var closed := 0
+func disappear(): closed += 1
+func _scroll_up(): pass
+func _scroll_down(): pass
+''' + board[board.index('func _input('):])
 
 
 def build_probe(project, output):
@@ -60,6 +123,7 @@ def build_probe(project, output):
     QA package, preserving its original pack. No original game assets are used.
     """
     names = ['project.godot', 'Game.gd', 'Utils.gd', 'FocusManager.gd', 'Service.gd', 'TouchOverlay.gd', 'runner.gd']
+    names += ['HeadlessOverlay.gd', 'scenes/_main/ch1sc1c/TvmScreen.gd']
     files = {name: (project / name).read_bytes() for name in names}
     adapter = '''extends Node
 var root: Window:
@@ -98,17 +162,27 @@ func quit(code: int = 0):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--patched-pck', type=pathlib.Path, help='Exercise local game handlers from check_real_pack.py')
     p.add_argument('--godot', type=pathlib.Path)
     p.add_argument('--android-libs', type=pathlib.Path)
     p.add_argument('--probe-pack', type=pathlib.Path, help='Build synthetic PCK for an isolated Android QA package')
     args = p.parse_args()
     if not args.godot and not args.probe_pack:
         p.error('Provide --godot to run tests or --probe-pack to build the Android test pack')
-    project = prepare_project()
+    if args.patched_pck and not args.godot:
+        p.error('--patched-pck requires --godot')
+    (ROOT / 'build').mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=ROOT / 'build', prefix='touch-') as directory:
+        run_checks(args, prepare_project(pathlib.Path(directory)))
+
+
+def run_checks(args, project):
     if args.probe_pack:
         build_probe(project, args.probe_pack)
     if not args.godot:
         return
+    if args.patched_pck:
+        prepare_minigames(project, args.patched_pck)
     env = os.environ.copy()
     # Isolate test preferences from both the app and developer's Godot config.
     data = project / 'userdata'
@@ -123,7 +197,7 @@ def main():
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=90)
     (ROOT / 'build/touch-test-results.txt').write_text(log.stdout)
     print(log.stdout, end='')
-    if log.returncode or 'SCRIPT ERROR' in log.stdout or 'ERROR:' in log.stdout or 'TOUCH TESTS PASSED' not in log.stdout:
+    if log.returncode or 'FAIL:' in log.stdout or 'SCRIPT ERROR' in log.stdout or 'ERROR:' in log.stdout or 'TOUCH TESTS PASSED' not in log.stdout:
         raise SystemExit(log.returncode or 1)
 
 if __name__ == '__main__':

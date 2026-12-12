@@ -181,6 +181,26 @@ public final class InstallerTests {
     PatchApplier.install(p, next, null, null);
     check(read(p, "res://one.gd").equals("next\n"), "Upgrade from pristine baseline");
     passed("APK revision upgrade uses original script baseline");
+    long updatedLength = p.length();
+    File metadata = bundle("v3.zip", "v3", "next", false);
+    check(PatchApplier.install(p, metadata, null, null) == 0, "Identical outputs");
+    check(p.length() == updatedLength, "Metadata upgrade must not grow PCK");
+    String updated = new String(PckPatcher.readFile(PatchApplier.stateFile(p), 1 << 20),
+        StandardCharsets.UTF_8);
+    check(new JSONObject(updated).getString("revision").equals("v3"), "Metadata committed");
+    passed("revision with identical outputs commits without appending");
+    File limited = fixture("limited.pck", false);
+    try (PckPatcher filtered = new PckPatcher(limited, java.util.Collections.singleton("res://one.gd"))) {
+      check(filtered.count == 2 && !filtered.hasEntry("res://two.gd"), "Only retain targets");
+      check(Arrays.equals(filtered.readBytes("res://one.gd"), bytes("line 0\n")), "Buffered index");
+    }
+    try (RandomAccessFile broken = new RandomAccessFile(limited, "rw")) {
+      broken.setLength(4103);
+    }
+    fails(() -> {
+      try (PckPatcher ignored = new PckPatcher(limited, java.util.Collections.singleton("res://one.gd"))) {}
+    });
+    passed("filtered index still rejects out-of-bounds non-targets");
     File bad = fixture("bad.pck", false), badZip = bundle("bad.zip", "bad", "bad", true);
     byte[] before = PckPatcher.readFile(bad, 1 << 20);
     fails(() -> PatchApplier.install(bad, badZip, null, null));

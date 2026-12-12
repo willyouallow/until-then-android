@@ -11,7 +11,7 @@ import re
 import shutil
 import zipfile
 from apk_format import (aligned_entry, dex_classes, manifest_attributes, update_manifest,
-                        verify_alignment, RELEASE_PACKAGE, TEST_PACKAGE)
+                        verify_alignment, small_page_libraries, RELEASE_PACKAGE, TEST_PACKAGE)
 from build_bundle import build
 from java_tools import run_java
 from native_patches import INK_LIBRARY, fix_ink_globals
@@ -24,7 +24,7 @@ def main():
     parser.add_argument('--tools-dir', type=pathlib.Path, required=True)
     parser.add_argument('--java')
     parser.add_argument('--version-code', type=int)
-    parser.add_argument('--version-name', help='Display version, same encoded length as the base (e.g. 1.1)')
+    parser.add_argument('--version-name', help='Display version, same encoded length as the base (e.g. 1.6)')
     parser.add_argument('--test-package', action='store_true', help='Install beside the existing game, with separate data')
     parser.add_argument('--application-id', help='Equal-length Android package; defaults to the new release package')
     parser.add_argument('--translation', type=pathlib.Path, help='Explicitly include your optional translation ZIP')
@@ -117,6 +117,8 @@ def main():
                   '--out', args.output, unsigned], args.java)
         run_java(['-jar', sdk / 'apksigner.jar', 'verify', '--verbose', args.output], args.java)
         verify_alignment(args.output)
+    for name in small_page_libraries(args.output):
+        print('Warning: ELF LOAD alignment below 16 KiB:', name)
     print('Built and checked:', args.output)
 
 if __name__ == '__main__':

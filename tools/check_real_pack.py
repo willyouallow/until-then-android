@@ -43,6 +43,8 @@ def main():
     parser.add_argument('--json', type=pathlib.Path, required=True)
     parser.add_argument('--java')
     parser.add_argument('--legacy-bundle', type=pathlib.Path)
+    parser.add_argument('--upgrade-from', type=pathlib.Path, action='append', default=[],
+                        help='Also install a previous schema-1 bundle before the new one')
     parser.add_argument('--translation', type=pathlib.Path)
     args = parser.parse_args()
     original, work = args.pck.resolve(), args.work.resolve()
@@ -58,6 +60,8 @@ def main():
     scenarios = ['original'] + (['legacy'] if args.legacy_bundle else []) + (['translation'] if args.translation else [])
     if args.legacy_bundle and args.translation:
         scenarios.append('legacy-translation')
+    upgrades = {f'upgrade-{i}-{bundle.name}': bundle for i, bundle in enumerate(args.upgrade_from)}
+    scenarios.extend(upgrades)
     results = []
     for scenario in scenarios:
         # All patch writes are append-only plus the index. Restore those bytes on
@@ -112,15 +116,33 @@ def main():
                     out.write(struct.pack('<QQ16sI', offset - base, len(data), hashlib.md5(data).digest(), 0))
         command = ['-Xmx256m', '-cp', str(ROOT / 'build/test-classes') + ':' + str(args.json),
                    'com.polychroma.untilthen.PackCheck', work, ROOT / 'patch_bundle.zip']
+        before_size = original_size
+        before = {}
+        if scenario in upgrades:
+            run_java(command[:-1] + [upgrades[scenario]], args.java)
+            before_size = work.stat().st_size
+            _, previous = index(work)
+            before = {t['path']: previous[t['path']] for t in manifest['targets']}
+            del previous
         run_java(command + ([args.translation] if scenario == 'translation' else []), args.java)
         installed_size = work.stat().st_size
         run_java(command, args.java)
         assert work.stat().st_size == installed_size, 'Repeated installation changed the pack'
         _, installed = index(work)
         state = json.loads(pathlib.Path(str(work) + '.android.json').read_text())
+        assert state['revision'] == manifest['revision']
+        assert installed.keys() == entries.keys()
+        moved = 0
         with work.open('rb') as stream:
             for target in manifest['targets']:
                 _, offset, size, md5 = installed[target['path']]
+                if before:
+                    prior = before[target['path']]
+                    if prior[2:] == (size, md5):
+                        assert prior == installed[target['path']], 'Unchanged entry was rewritten'
+                    else:
+                        assert offset >= before_size
+                        moved += 1
                 assert base <= offset <= installed_size - size
                 stream.seek(offset)
                 data = stream.read(size)
@@ -129,6 +151,8 @@ def main():
                 assert sha == state['outputs'][target['path']]
                 assert sha in [source['result_sha256'] for source in target['sources']]
         results.append({'scenario': scenario, 'verified_targets': len(manifest['targets']), 'index_entries': len(installed), 'size': installed_size})
+        if before:
+            results[-1].update(changed=moved, appended_bytes=installed_size - before_size)
         print('PASS', results[-1], flush=True)
     with original.open('rb') as stream:
         assert stream.read(base) == pristine_index

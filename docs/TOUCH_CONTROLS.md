@@ -1,10 +1,20 @@
-# Adaptive Android touch controls (v1.4 candidate)
+# Android touch controls in 1.6
 
 Open the small sliders button in the upper-left corner of the game. The game
 pauses while the touch settings or layout editor are open. Closing them restores
 the previous pause state, including when opened from the pause menu.
 
-The default adaptive layout follows the active game state:
+New installations use the fixed gamepad. It keeps ABXY, the D-pad or stick,
+shoulders and SKIP available during gameplay and menus. SKIP uses the active
+intro command when present. Hold A in chat to type, then release and press it
+again to send. A normal A press outside typing no longer emits a typing key.
+The right stick moves the virtual cursor independently of touches on buttons.
+The cursor resets when leaving a scene.
+
+Select **Adaptive** to follow the current game state. Both existing adaptive
+and fixed profiles survive updates. The ticket machine and active minigames
+use full controls. Hidden and fully transparent panels do not select a mode.
+In adaptive mode the following layouts apply.
 
 - Exploration: horizontal movement and one contextual interaction action.
   Scenes with vertical player movement keep four directions.
@@ -32,7 +42,7 @@ button stays reachable when touch controls are manually hidden.
 
 **Move controls** opens a paused preview. Drag movement, action, auxiliary,
 scroll-stick or rhythm groups. Done saves; Cancel restores previous positions;
-Reset positions resets only the previewed mode. Choose Full controller or Rhythm
+Reset positions resets only the previewed mode. Losing focus or resizing ends the current drag. Pending settings writes exclude unconfirmed preview positions. Choose Full controller or Rhythm
 before opening the editor to configure those layouts. Positions are normalized
 to the safe viewport, mirrored for left-handed mode and bounded after resizing.
 
@@ -47,7 +57,13 @@ stick preferences migrate. The ZIP backup/import and developer backup helper now
 include this file, in addition to game input bindings in `input.res`. No root is
 required by the APK.
 
-## Проверка и ограничения
+## Проверка версии 1.6
+
+На Godot 4.1.4 и 4.8 прошли по 420 проверок с параметром `--patched-pck`.
+Для проверки без ресурсов игры опустите этот параметр. Подробности и границы
+проверки приведены в [отчёте](TEST_RESULTS.ru.md).
+
+## История проверки версии 1.4
 
 Production overlay прошёл 353 проверки в изолированном проекте нативного Android
 Godot 4.8 (`--headless`) и в движке Godot 4.1.4 из установленного тестового APK,

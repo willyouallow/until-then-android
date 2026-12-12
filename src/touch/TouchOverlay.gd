@@ -28,7 +28,7 @@ class TouchOverlayControl extends Control:
 	var control_scale := 1.0
 	var left_handed := false
 	var movement_style := 0 # Auto, stick, four directions, horizontal rocker.
-	var layout_profile := 0 # Adaptive, complete controller, rhythm.
+	var layout_profile := 1 # 0 adaptive, 1 fixed gamepad, 2 rhythm.
 	var show_next := false
 	var positions := {}
 	var context := "story"
@@ -43,6 +43,7 @@ class TouchOverlayControl extends Control:
 	var btn_pressed_count := {}
 	var _owned_move_dirs := {}
 	var _action_owners := {}
+	var _button_routes := {}
 	# Keep ownership until UP even if a scene/layout changes under a held finger.
 	var _consumed_fingers := {}
 	var _swallow_mouse_release := false
@@ -58,6 +59,7 @@ class TouchOverlayControl extends Control:
 	var _held_nav_dir := ""
 	var _held_nav_timer := 0.0
 	var _held_nav_repeating := false
+	var _cursor_marker := Vector2(-1, -1)
 	var _context_timer := 0.0
 	var _prefs_timer := -1.0
 	var _cache_dirty := true
@@ -93,10 +95,13 @@ class TouchOverlayControl extends Control:
 
 	func _ready():
 		_load_prefs()
-		get_viewport().size_changed.connect(_rebuild_layout)
+		get_viewport().size_changed.connect(_viewport_resized)
 		Input.joy_connection_changed.connect(_on_joy_connection_changed)
 		get_tree().node_added.connect(_on_node_added)
 		get_tree().node_removed.connect(_on_node_removed)
+		if Game.has_signal("will_change_scene"):
+			Game.will_change_scene.connect(_on_scene_changing)
+		_rescan()
 		_refresh_controller()
 		_refresh_context()
 
@@ -126,7 +131,7 @@ class TouchOverlayControl extends Control:
 		# Migrate the old explicit analog-stick preference without losing it.
 		if not cfg.has_section_key("touch", "movement") and cfg.get_value("touch", "dpad_mode", true) == false:
 			movement_style = 1
-		layout_profile = int(_number(cfg.get_value("touch", "profile", 0), 0, 0, 2))
+		layout_profile = int(_number(cfg.get_value("touch", "profile", 1), 1, 0, 2))
 		show_next = cfg.get_value("touch", "show_next", false) == true
 		var stored = cfg.get_value("touch", "positions", {})
 		if stored is Dictionary:
@@ -137,7 +142,7 @@ class TouchOverlayControl extends Control:
 
 	func _save_prefs():
 		var cfg := ConfigFile.new()
-		cfg.set_value("touch", "version", 2)
+		cfg.set_value("touch", "version", 4)
 		cfg.set_value("touch", "visible", ui_visible)
 		cfg.set_value("touch", "opacity", base_alpha)
 		cfg.set_value("touch", "scale", control_scale)
@@ -145,7 +150,7 @@ class TouchOverlayControl extends Control:
 		cfg.set_value("touch", "movement", movement_style)
 		cfg.set_value("touch", "profile", layout_profile)
 		cfg.set_value("touch", "show_next", show_next)
-		cfg.set_value("touch", "positions", positions)
+		cfg.set_value("touch", "positions", _edit_before if _editing else positions)
 		# A killed game must not leave a half-written configuration.
 		if cfg.save(CFG_PATH + ".tmp") == OK:
 			DirAccess.rename_absolute(CFG_PATH + ".tmp", CFG_PATH)
@@ -158,21 +163,21 @@ class TouchOverlayControl extends Control:
 	func _on_node_added(node: Node):
 		if node == self or is_ancestor_of(node):
 			return
-		var script = node.get_script()
-		if not script is GDScript:
-			return
-		var path: String = script.resource_path.to_lower()
-		# Notes and effects can be spawned every frame. Rescan only for a new
-		# script or a node which can actually change the interaction context.
-		if not _source_info.has(path) or _source_info[path][0] or "speechbubble" in path or "thoughtbubble" in path or "choicetextfield" in path or "rhythm" in path or "minigame" in path or path.ends_with("/mainmenu/mainmenu.gd"):
-			_cache_dirty = true
+		_track_node(node)
 
 	func _on_node_removed(node: Node):
-		if node in _speech_nodes or node in _thought_nodes or node in _minigames or node in _rhythm_nodes or node in _typing_nodes or node in _skip_nodes or node in _menu_nodes:
-			_cache_dirty = true
+		_menu_nodes.erase(node)
+		_skip_nodes.erase(node)
+		if layout_profile != 0:
+			return
+		_speech_nodes.erase(node)
+		_thought_nodes.erase(node)
+		_minigames.erase(node)
+		_rhythm_nodes.erase(node)
+		_typing_nodes.erase(node)
 		for walker in _walkers:
 			if walker[0] == node:
-				_cache_dirty = true
+				_walkers.erase(walker)
 				break
 
 	func _on_joy_connection_changed(_device: int, _connected: bool):
@@ -208,19 +213,28 @@ class TouchOverlayControl extends Control:
 			elif _held_nav_repeating and _held_nav_timer >= REPEAT_INTERVAL:
 				_held_nav_timer = 0.0
 				_pulse_nav_echo(_held_nav_dir)
+		var marker: Vector2 = Utils.get_game_cursor_position() if Utils.touch_cursor_visible else Vector2(-1, -1)
+		if marker != _cursor_marker:
+			_cursor_marker = marker
+			queue_redraw()
 		_context_timer += delta
 		if _context_timer >= 0.12:
 			_context_timer = 0.0
 			_refresh_controller()
-			if not _modal_active:
+			if not _modal_active and not controller_connected:
 				_refresh_context()
+
+	func _on_scene_changing():
+		_release_all_inputs()
+		Utils.reset_game_cursor()
+		_cache_dirty = true
 
 	func _node_visible(node: Node) -> bool:
 		if not is_instance_valid(node) or not node.is_inside_tree() or node.is_queued_for_deletion():
 			return false
 		var parent = node
 		while parent != null:
-			if parent is CanvasItem and not parent.visible:
+			if parent is CanvasItem and (not parent.visible or parent.modulate.a <= 0.0):
 				return false
 			if parent is CanvasLayer and not parent.visible:
 				return false
@@ -236,32 +250,38 @@ class TouchOverlayControl extends Control:
 	func _cache_nodes(node: Node):
 		if node == self or node == get_parent():
 			return
+		_track_node(node)
+		for child in node.get_children():
+			_cache_nodes(child)
+
+	func _track_node(node: Node):
 		var script = node.get_script()
 		if script is GDScript:
 			var path: String = script.resource_path.to_lower()
+			if path.ends_with("/ui/screens/game/mainmenu/mainmenu.gd"):
+				_menu_nodes.append(node)
+				return
+			if path.ends_with("/scenes/_cutscenes/skiphint.gd") or path.ends_with("/components/animationplayer/skiphint.gd"):
+				_skip_nodes.append(node)
+				return
+			if layout_profile != 0:
+				return
 			if path.ends_with("/speechbubble/speechbubble.gd"):
 				_speech_nodes.append(node)
 			elif path.ends_with("/thoughtbubble/thoughtbubble.gd"):
 				_thought_nodes.append(node)
 			elif path.ends_with("/chatscreen/choicetextfield.gd"):
 				_typing_nodes.append(node)
-			elif path.ends_with("/scenes/_cutscenes/skiphint.gd") or path.ends_with("/components/animationplayer/skiphint.gd"):
-				_skip_nodes.append(node)
-			elif path.ends_with("/ui/screens/game/mainmenu/mainmenu.gd"):
-				# The opening bedroom embeds its main menu inside a gameplay scene.
-				_menu_nodes.append(node)
 			elif path.ends_with("/rhythmservice.gd") or path.ends_with("/karaoke/inputhandler.gd"):
 				_rhythm_nodes.append(node)
-			elif ("minigame" in path and not "controller" in path and not "/rhythm-minigame/" in path) or path.ends_with("/binoculars.gd"):
+			elif ("minigame" in path.get_file() and not "controller" in path) or path.ends_with("/binoculars.gd") or path.ends_with("/ch1sc1c/tvmscreen.gd"):
 				_minigames.append(node)
 			if not _source_info.has(path):
 				var source: String = script.source_code
 				_source_info[path] = ["move_left" in source and "move_right" in source and "focus.active" in source and "Input." in source, "move_up" in source and "move_down" in source]
 			var info: Array = _source_info[path]
-			if info[0] and not "minigame" in path and ("focus" in node or node.get_node_or_null("Focus") != null):
+			if info[0] and not "minigame" in path:
 				_walkers.append([node, info[1]])
-		for child in node.get_children():
-			_cache_nodes(child)
 
 	func _rescan():
 		_speech_nodes.clear()
@@ -295,6 +315,8 @@ class TouchOverlayControl extends Control:
 		for node in _rhythm_nodes:
 			if not _node_visible(node):
 				continue
+			if node.has_method("get_rhythm_chart") and not is_instance_valid(node.get_rhythm_chart()):
+				continue
 			if node.has_method("is_playing") and node.is_playing():
 				return true
 			if not node.has_method("is_playing"):
@@ -316,7 +338,13 @@ class TouchOverlayControl extends Control:
 		_typing_target = null
 		if not Utils.is_phone_active:
 			return ""
-		for node in _typing_nodes:
+		var candidates := _typing_nodes
+		var navigator = Service.of("ScreenNavigator")
+		if is_instance_valid(navigator) and navigator.has_method("top"):
+			var screen = navigator.top()
+			var field = screen.get("choice_text_field") if is_instance_valid(screen) and "choice_text_field" in screen else null
+			candidates = [field] if is_instance_valid(field) else []
+		for node in candidates:
 			if not _node_visible(node):
 				continue
 			var state = node.get("state")
@@ -332,14 +360,15 @@ class TouchOverlayControl extends Control:
 		return ""
 
 	func _select_context(facts: Dictionary) -> String:
-		if facts.get("menu", false):
-			return "menu"
-		if facts.get("cutscene", false):
-			return "cutscene"
+		# Manual layouts remain identical in menus, cutscenes and gameplay.
 		if layout_profile == 1:
 			return "full"
 		if layout_profile == 2:
 			return "rhythm"
+		if facts.get("menu", false):
+			return "menu"
+		if facts.get("cutscene", false):
+			return "cutscene"
 		if facts.get("dialogue", false):
 			return "dialogue"
 		if facts.get("phone", false):
@@ -383,7 +412,33 @@ class TouchOverlayControl extends Control:
 		return ""
 
 	func _refresh_context():
-		if _cache_dirty or _cached_scene != get_tree().current_scene:
+		if layout_profile != 0:
+			var next := "rhythm" if layout_profile == 2 else "full"
+			var scene = get_tree().current_scene
+			if scene != _cached_scene:
+				_release_all_inputs()
+				_cached_scene = scene
+			var stage := _phone_state()
+			if stage != _phone_stage:
+				# A held Type press must stop before Send becomes available, but a
+				# change in chat state must not release movement or rebuild ABXY.
+				for id in _button_routes.keys():
+					if _button_routes[id].typing:
+						btn_pressed_count[id] = 1
+						_release_button(id)
+						for finger in finger_btn:
+							if finger_btn[finger] == id:
+								finger_btn[finger] = ""
+								finger_kind.erase(finger)
+				_phone_stage = stage
+			if context != next or (buttons.is_empty() and not controller_connected):
+				context = next
+				_rebuild_layout()
+			return
+		if _cached_scene != get_tree().current_scene:
+			_release_all_inputs()
+			_cache_dirty = true
+		if _cache_dirty:
 			_rescan()
 		var scene = get_tree().current_scene
 		var path: String = scene.scene_file_path if is_instance_valid(scene) else ""
@@ -406,7 +461,10 @@ class TouchOverlayControl extends Control:
 			"explore": explore and FocusManager.is_focus_universal()
 		})
 		var label := _action_label()
-		var changed := next_context != context or vertical != vertical_movement or stage != _phone_stage or skip_action != _skip_action or buttons.is_empty()
+		var changed := next_context != context or buttons.is_empty()
+		changed = changed or (next_context == "explore" and vertical != vertical_movement)
+		changed = changed or (next_context == "phone" and stage != _phone_stage)
+		changed = changed or (next_context == "cutscene" and skip_action != _skip_action)
 		context = next_context
 		vertical_movement = vertical
 		_phone_stage = stage
@@ -414,8 +472,13 @@ class TouchOverlayControl extends Control:
 		_primary_text = label
 		if changed:
 			_rebuild_layout()
+		elif context == "phone" and buttons.has("phone_direct") and is_instance_valid(_typing_target):
+			var field: Rect2 = _typing_target.get_global_rect()
+			buttons.phone_direct.center = field.get_center()
+			buttons.phone_direct.size = field.size
 		elif buttons.has("primary") and context == "explore" and buttons.primary.label != label:
 			buttons.primary.label = label
+			_cache_button_drawing(buttons.primary)
 			queue_redraw()
 
 	func _layout_context() -> String:
@@ -473,6 +536,33 @@ class TouchOverlayControl extends Control:
 
 	func _add_button(id: String, group: String, center: Vector2, dimensions: Vector2, label: String = "", joy: int = -1, action: String = "", arrow: String = "", kind: String = "game"):
 		buttons[id] = {"id": id, "group": group, "center": center, "size": dimensions, "label": label, "joy_btn": joy, "extra_action": action, "arrow": arrow, "kind": kind, "draw": true}
+		_cache_button_drawing(buttons[id])
+
+	func _cache_button_drawing(button: Dictionary):
+		var color := ACCENT if button.id in ["primary", "btn_a"] else INK
+		var alpha := maxf(base_alpha, 0.45) if button.kind == "utility" else base_alpha
+		for pressed in [false, true]:
+			var opacity := minf(alpha + 0.24, 1.0) if pressed else alpha
+			var style := StyleBoxFlat.new()
+			style.bg_color = Color(0.07,0.08,0.10,opacity * (0.9 if pressed else 0.6))
+			style.border_color = Color(color, opacity * (0.9 if pressed else 0.65))
+			style.set_border_width_all(maxi(1, roundi(unit)))
+			var radius: float = minf(button.size.x, button.size.y) * 0.5 if button.id in ["btn_a", "btn_b", "btn_x", "btn_y"] else minf(button.size.y * 0.5, 22.0 * unit * control_scale)
+			style.set_corner_radius_all(roundi(radius))
+			button["pressed_style" if pressed else "normal_style"] = style
+		var font := ThemeDB.fallback_font
+		var font_size := roundi((19 if button.size.y < 90 * unit * control_scale else 22) * unit * control_scale)
+		var text: String = button.label
+		if font != null and not text.is_empty():
+			while font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x > button.size.x - 26 * unit * control_scale and text.length() > 2:
+				text = text.left(text.length() - 2).strip_edges() + "…"
+			var width := font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x
+			button.text_offset = Vector2(-width * 0.5, (font.get_ascent(font_size) - font.get_descent(font_size)) * 0.5)
+		else:
+			button.text_offset = Vector2.ZERO
+		button.draw_font = font
+		button.draw_font_size = font_size
+		button.draw_text = text
 
 	func _rebuild_layout():
 		_release_all_inputs()
@@ -511,7 +601,7 @@ class TouchOverlayControl extends Control:
 		elif mode in ["explore", "full"]:
 			var home := _get_lstick_home()
 			if not _stick_enabled():
-				var rocker := movement_style == 3 or (movement_style == 0 and mode == "explore" and not vertical_movement)
+				var rocker := mode == "explore" and (movement_style == 3 or (movement_style == 0 and not vertical_movement))
 				if rocker:
 					_add_button("d_left", "move", home + Vector2(-54, 0) * s, Vector2(102, 80) * s, "", JOY_BUTTON_DPAD_LEFT, "move_left", "left", "move")
 					_add_button("d_right", "move", home + Vector2(54, 0) * s, Vector2(102, 80) * s, "", JOY_BUTTON_DPAD_RIGHT, "move_right", "right", "move")
@@ -530,8 +620,7 @@ class TouchOverlayControl extends Control:
 				var offsets := [Vector2(0,84), Vector2(84,0), Vector2(-84,0), Vector2(0,-84)]
 				var joys := [JOY_BUTTON_A, JOY_BUTTON_B, JOY_BUTTON_X, JOY_BUTTON_Y]
 				for i in range(4):
-					var typing: bool = i == 0 and _phone_stage == "typing"
-					_add_button("btn_" + letters[i].to_lower(), "action", center + offsets[i] * s, Vector2(76,76) * s, letters[i], -1 if typing else joys[i], "k_interact" if i == 0 else "", "", "typing" if typing else "game")
+					_add_button("btn_" + letters[i].to_lower(), "action", center + offsets[i] * s, Vector2(76,76) * s, letters[i], joys[i])
 				var extra := _group_center("extras", Vector2(0.86, 0.43), Vector2(140, 36) * s)
 				_add_button("btn_lb", "extras", extra + Vector2(-98,0) * s, Vector2(84,62) * s, "LB", JOY_BUTTON_LEFT_SHOULDER)
 				_add_button("btn_skip", "extras", extra, Vector2(96,62) * s, "SKIP", -2, "skip_text")
@@ -581,9 +670,19 @@ class TouchOverlayControl extends Control:
 			return true
 		return _cursor_enabled() and pos.distance_to(_get_rstick_home()) <= 60.0 * unit * control_scale
 
+	func _stop_drag():
+		_edit_finger = -1
+		_edit_group = ""
+		_edit_offset = Vector2.ZERO
+
+	func _viewport_resized():
+		_stop_drag()
+		_rebuild_layout()
+
 	func _notification(what: int):
 		if what == NOTIFICATION_APPLICATION_FOCUS_OUT or what == NOTIFICATION_WM_WINDOW_FOCUS_OUT:
 			_release_all_inputs()
+			_stop_drag()
 			_consumed_fingers.clear()
 			_swallow_mouse_release = false
 			if _prefs_timer >= 0.0:
@@ -608,6 +707,10 @@ class TouchOverlayControl extends Control:
 		if event.device == Utils.TOUCH_INPUT_DEVICE:
 			return
 		if controller_connected:
+			if event is InputEventMouseMotion and _consumed_fingers.is_empty():
+				Utils.note_real_pointer(event.position)
+			elif (event is InputEventScreenTouch or event is InputEventScreenDrag) and not _consumed_fingers.has(event.index):
+				Utils.note_real_pointer(event.position)
 			# Finish only previously owned fingers. All new touches pass through.
 			if event is InputEventScreenTouch and not event.pressed:
 				if _handle_touch_up(event.index):
@@ -637,17 +740,23 @@ class TouchOverlayControl extends Control:
 					_consumed_fingers[event.index] = true
 					_swallow_mouse_release = true
 					get_viewport().set_input_as_handled()
+				else:
+					Utils.note_real_pointer(event.position)
 			elif _handle_touch_up(event.index):
 				get_viewport().set_input_as_handled()
 		elif event is InputEventScreenDrag:
 			if _handle_touch_drag(event.index, event.position):
 				get_viewport().set_input_as_handled()
+			else:
+				Utils.note_real_pointer(event.position)
+		elif event is InputEventMouseMotion:
+			if _swallow_mouse_release or not _consumed_fingers.is_empty() or _is_point_on_overlay(event.position):
+				get_viewport().set_input_as_handled()
+			else:
+				Utils.note_real_pointer(event.position)
 		elif event is InputEventMouseButton:
 			if _swallow_mouse_release or _is_point_on_overlay(event.position) or not _consumed_fingers.is_empty():
 				_swallow_mouse_release = event.pressed
-				get_viewport().set_input_as_handled()
-		elif event is InputEventMouseMotion:
-			if _swallow_mouse_release or _is_point_on_overlay(event.position) or not _consumed_fingers.is_empty():
 				get_viewport().set_input_as_handled()
 
 	func _utility(id: String):
@@ -656,6 +765,7 @@ class TouchOverlayControl extends Control:
 			"edit_done": _end_edit(true)
 			"edit_cancel": _end_edit(false)
 			"edit_reset":
+				_stop_drag()
 				for key in positions.keys():
 					if key.begins_with(_editor_context + "/"):
 						positions.erase(key)
@@ -802,8 +912,20 @@ class TouchOverlayControl extends Control:
 		if cnt > 1 or not buttons.has(id):
 			return
 		var b: Dictionary = buttons[id]
-		var jb: int = b["joy_btn"]
+		if id == "btn_a":
+			_phone_stage = _phone_state()
+		var typing: bool = b.kind == "typing" or (id == "btn_a" and _phone_stage == "typing")
+		var jb: int = -1 if typing else int(b.joy_btn)
 		var arr: String = b["arrow"]
+		var act: String = "k_interact" if typing else str(b.extra_action)
+		if id == "btn_skip":
+			var skip_action := _active_skip_action()
+			if skip_action == "ui_cancel":
+				jb = JOY_BUTTON_B
+			elif skip_action == "skip":
+				jb = -1
+				act = "skip"
+		_button_routes[id] = {"joy": jb, "action": act, "typing": typing}
 
 		if b["kind"] == "move":
 			_ensure_menu_focus()
@@ -812,7 +934,7 @@ class TouchOverlayControl extends Control:
 		elif jb == JOY_BUTTON_A:
 			_ensure_menu_focus()
 
-		if b["kind"] == "typing":
+		if typing:
 			_emit_typing_key(true)
 		if b["kind"] == "rhythm":
 			_emit_rhythm_key(arr, true)
@@ -821,7 +943,6 @@ class TouchOverlayControl extends Control:
 		elif jb == -2:
 			_emit_axis(JOY_AXIS_TRIGGER_LEFT, 1.0)
 
-		var act: String = b["extra_action"]
 		if act != "" and not (act in ["move_up", "move_down", "move_left", "move_right"]):
 			_emit_action(act, true)
 
@@ -838,7 +959,9 @@ class TouchOverlayControl extends Control:
 		if not buttons.has(id):
 			return
 		var b: Dictionary = buttons[id]
-		var jb: int = b["joy_btn"]
+		var route: Dictionary = _button_routes.get(id, {"joy": b.joy_btn, "action": b.extra_action, "typing": b.kind == "typing"})
+		_button_routes.erase(id)
+		var jb: int = route.joy
 		var arr: String = b["arrow"]
 
 		if b["kind"] == "move":
@@ -846,7 +969,7 @@ class TouchOverlayControl extends Control:
 				_stop_nav_repeat()
 			_set_dpad_move_strength(arr, false)
 
-		if b["kind"] == "typing":
+		if route.typing:
 			_emit_typing_key(false)
 		if b["kind"] == "rhythm":
 			_emit_rhythm_key(arr, false)
@@ -855,7 +978,7 @@ class TouchOverlayControl extends Control:
 		elif jb == -2:
 			_emit_axis(JOY_AXIS_TRIGGER_LEFT, 0.0)
 
-		var act: String = b["extra_action"]
+		var act: String = route.action
 		if act != "" and not (act in ["move_up", "move_down", "move_left", "move_right"]):
 			_emit_action(act, false)
 
@@ -883,9 +1006,11 @@ class TouchOverlayControl extends Control:
 			ev.action = move_act
 			ev.pressed = pressed
 			ev.strength = 1.0 if pressed else 0.0
-			Input.parse_input_event(ev)
+			_dispatch_event(ev)
 
 	func _start_nav_repeat(dir: String):
+		if _menu_focus_scope() == null:
+			return
 		_held_nav_dir = dir
 		_held_nav_timer = 0.0
 		_held_nav_repeating = false
@@ -896,6 +1021,9 @@ class TouchOverlayControl extends Control:
 		_held_nav_repeating = false
 
 	func _pulse_nav_echo(dir: String):
+		if _menu_focus_scope() == null:
+			_stop_nav_repeat()
+			return
 		_ensure_menu_focus()
 		var keycode := KEY_NONE
 		if dir == "up":
@@ -913,12 +1041,12 @@ class TouchOverlayControl extends Control:
 		kd.physical_keycode = keycode
 		kd.pressed = true
 		kd.echo = true
-		Input.parse_input_event(kd)
+		_dispatch_event(kd)
 		var ku := InputEventKey.new()
 		ku.keycode = keycode
 		ku.physical_keycode = keycode
 		ku.pressed = false
-		Input.parse_input_event(ku)
+		_dispatch_event(ku)
 
 	func _has_visible_subwindow(n: Node) -> bool:
 		if n is Window and n != get_tree().root and (n as Window).visible:
@@ -932,21 +1060,25 @@ class TouchOverlayControl extends Control:
 		var vp := get_viewport()
 		if vp == null or vp.gui_get_focus_owner() != null:
 			return
-		var root := get_tree().root
-		if _has_visible_subwindow(root):
+		var scope := _menu_focus_scope()
+		if scope == null or _has_visible_subwindow(scope):
 			return
-		# Only auto-restore GUI focus if a Menu Page (PauseScreen, MainMenu, Settings, etc.) is currently visible!
-		var pause_node := root.get_node_or_null("PauseScreen")
-		if pause_node != null and pause_node.visible:
-			var target := _find_page_focus_target(pause_node)
-			if target != null:
-				target.grab_focus()
-				return
-		var cur := get_tree().current_scene
-		if cur != null:
-			var target := _find_page_focus_target(cur)
-			if target != null:
-				target.grab_focus()
+		var target := _find_page_focus_target(scope)
+		if target != null:
+			target.grab_focus()
+
+	func _menu_focus_scope() -> Node:
+		# A movement press must never walk the whole 3D scene looking for UI.
+		var pause_node := get_tree().root.get_node_or_null("PauseScreen")
+		if is_instance_valid(pause_node) and pause_node.visible:
+			return pause_node
+		for menu in _menu_nodes:
+			if _node_visible(menu):
+				return menu
+		var scene = get_tree().current_scene
+		if is_instance_valid(scene) and scene.scene_file_path.begins_with("res://ui/screens/Game/"):
+			return scene
+		return null
 
 	func _find_page_focus_target(n: Node) -> Control:
 		if n == null:
@@ -992,6 +1124,7 @@ class TouchOverlayControl extends Control:
 		for id in btn_pressed_count.keys():
 			btn_pressed_count[id] = 1
 			_release_button(id)
+		_button_routes.clear()
 		for dir in _owned_move_dirs.keys():
 			_set_dpad_move_strength(dir, false)
 		finger_btn.clear()
@@ -1011,20 +1144,23 @@ class TouchOverlayControl extends Control:
 		_emit_joy_btn(jb, true)
 		get_tree().create_timer(0.06, true).timeout.connect(func(): _emit_joy_btn(jb, false))
 
+	func _dispatch_event(event: InputEvent):
+		Input.parse_input_event(event)
+
 	func _emit_joy_btn(button_index: int, is_pressed: bool):
 		var ev := InputEventJoypadButton.new()
 		ev.device = Utils.TOUCH_INPUT_DEVICE
 		ev.button_index = button_index as JoyButton
 		ev.pressed = is_pressed
 		ev.pressure = 1.0 if is_pressed else 0.0
-		Input.parse_input_event(ev)
+		_dispatch_event(ev)
 
 	func _emit_axis(axis: int, val: float):
 		var ev := InputEventJoypadMotion.new()
 		ev.device = Utils.TOUCH_INPUT_DEVICE
 		ev.axis = axis as JoyAxis
 		ev.axis_value = val
-		Input.parse_input_event(ev)
+		_dispatch_event(ev)
 
 	func _emit_action(action_name: String, is_pressed: bool):
 		if not InputMap.has_action(action_name):
@@ -1048,7 +1184,7 @@ class TouchOverlayControl extends Control:
 		ev.action = action_name
 		ev.pressed = is_pressed
 		ev.strength = 1.0 if is_pressed else 0.0
-		Input.parse_input_event(ev)
+		_dispatch_event(ev)
 
 	func _emit_typing_key(pressed: bool):
 		# PreTypeState requires a key event. An unmapped key starts its typing
@@ -1056,7 +1192,7 @@ class TouchOverlayControl extends Control:
 		var event := InputEventKey.new()
 		event.device = Utils.TOUCH_INPUT_DEVICE
 		event.pressed = pressed
-		Input.parse_input_event(event)
+		_dispatch_event(event)
 
 	func _emit_rhythm_key(direction: String, pressed: bool):
 		var action := "rhythm_" + direction
@@ -1068,7 +1204,7 @@ class TouchOverlayControl extends Control:
 				event.device = Utils.TOUCH_INPUT_DEVICE
 				event.pressed = pressed
 				event.echo = false
-				Input.parse_input_event(event)
+				_dispatch_event(event)
 				return
 
 	func _open_settings():
@@ -1211,7 +1347,7 @@ class TouchOverlayControl extends Control:
 		box.add_child(hint)
 		_slider(box, _t("Opacity", "Непрозрачность"), 0.15, 0.90, 0.01, base_alpha, func(value): base_alpha = value; _prefs_changed())
 		_slider(box, _t("Button size", "Размер кнопок"), 0.75, 1.40, 0.05, control_scale, func(value): control_scale = value; _prefs_changed())
-		_option(box, _t("Layout", "Режим управления"), [_t("Adaptive", "Адаптивный"), _t("Full controller", "Полный контроллер"), _t("Four rhythm pads", "Четыре ритм-кнопки")], layout_profile, func(value): layout_profile = value; _prefs_changed())
+		_option(box, _t("Layout", "Режим управления"), [_t("Adaptive", "Адаптивный"), _t("Full controller", "Полный контроллер"), _t("Four rhythm pads", "Четыре ритм-кнопки")], layout_profile, _change_profile)
 		_option(box, _t("Movement", "Движение"), [_t("Automatic", "Автоматически"), _t("Analog stick", "Аналоговый стик"), _t("Four directions", "Четыре направления"), _t("Left / right", "Влево / вправо")], movement_style, func(value): movement_style = value; _prefs_changed())
 		_check(box, _t("Left-handed layout", "Управление для левши"), left_handed, func(value): left_handed = value; _prefs_changed())
 		_check(box, _t("Show touch controls", "Показывать сенсорные кнопки"), ui_visible, func(value): ui_visible = value; _prefs_changed())
@@ -1222,11 +1358,17 @@ class TouchOverlayControl extends Control:
 		_update_metrics()
 		done.grab_focus()
 
+	func _change_profile(value: int):
+		layout_profile = value
+		_rescan()
+		_refresh_context()
+		_prefs_changed()
+
 	func _reset_settings():
 		base_alpha = 0.48
 		control_scale = 1.0
 		movement_style = 0
-		layout_profile = 0
+		layout_profile = 1
 		left_handed = false
 		show_next = false
 		ui_visible = true
@@ -1347,7 +1489,6 @@ class TouchOverlayControl extends Control:
 			_draw_stick(_get_lstick_home(), lstick_current, lstick_finger != -1, 84 * s)
 		if _cursor_enabled():
 			_draw_stick(_get_rstick_home(), rstick_current, rstick_finger != -1, 44 * s)
-		var font := ThemeDB.fallback_font
 		for id in buttons:
 			var button: Dictionary = buttons[id]
 			if not button.draw:
@@ -1357,30 +1498,31 @@ class TouchOverlayControl extends Control:
 			var alpha := maxf(base_alpha, 0.45) if utility else base_alpha
 			if pressed:
 				alpha = minf(alpha + 0.24, 1.0)
-			var color := ACCENT if id == "primary" else INK
+			var color := ACCENT if id in ["primary", "btn_a"] else INK
 			var rect := Rect2(button.center - button.size * 0.5, button.size)
-			var style := StyleBoxFlat.new()
-			style.bg_color = Color(0.07,0.08,0.10,alpha * (0.9 if pressed else 0.6))
-			style.border_color = Color(color, alpha * (0.9 if pressed else 0.65))
-			style.set_border_width_all(maxi(1, roundi(u)))
-			style.set_corner_radius_all(roundi(minf(button.size.y * 0.5, 28.0 * s)))
-			draw_style_box(style, rect)
+			if id in ["btn_a", "btn_b", "btn_x", "btn_y"]:
+				# Godot 4.1 rounded StyleBox circles have a seam on Adreno.
+				var radius := minf(button.size.x, button.size.y) * 0.5
+				draw_circle(button.center, radius, Color(0.07,0.08,0.10,alpha * (0.9 if pressed else 0.6)))
+				draw_arc(button.center, radius, 0, TAU, 64, Color(color, alpha * (0.9 if pressed else 0.65)), maxf(1.0, unit), true)
+			else:
+				draw_style_box(button.pressed_style if pressed else button.normal_style, rect)
 			var foreground := Color(color, minf(alpha * 1.5, 1.0))
 			if button.arrow != "":
 				_draw_symbol(button.center, button.arrow, 17.0 * (u if utility or id == "pause" else s), foreground)
-			elif font != null and not button.label.is_empty():
-				var font_size := roundi((19 if button.size.y < 90 * s else 22) * s)
-				var text: String = button.label
-				while font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x > button.size.x - 26 * s and text.length() > 2:
-					text = text.left(text.length() - 2).strip_edges() + "…"
-				var width := font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x
-				var baseline: float = button.center.y + (font.get_ascent(font_size) - font.get_descent(font_size)) * 0.5
-				draw_string(font, Vector2(button.center.x - width * 0.5, baseline), text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size, foreground)
+			elif button.draw_font != null and not button.draw_text.is_empty():
+				draw_string(button.draw_font, button.center + button.text_offset, button.draw_text, HORIZONTAL_ALIGNMENT_LEFT, -1, button.draw_font_size, foreground)
+		if not _editing and not _modal_active and Utils.touch_cursor_visible:
+			var point: Vector2 = Utils.get_game_cursor_position()
+			draw_circle(point, 7 * u, Color(0.03,0.04,0.06,0.85))
+			draw_arc(point, 7 * u, 0, TAU, 32, Color(INK,0.95), 1.8 * u, true)
+			draw_circle(point, 1.8 * u, ACCENT)
 		if _editing:
 			for group in GROUP_NAMES:
 				var bounds := _group_bounds(group)
 				if bounds.has_area():
 					draw_rect(bounds.grow(8 * u), Color(ACCENT,0.55), false, 1.0 * u)
+			var font := ThemeDB.fallback_font
 			if font != null:
 				var hint := _t("Drag a control group. The game is paused.", "Перетаскивайте группы кнопок. Игра на паузе.")
 				draw_string(font, Vector2(vp_size.x * 0.2, safe_rect.end.y - 6 * u), hint, HORIZONTAL_ALIGNMENT_CENTER, vp_size.x * 0.6, roundi(19 * u), INK)

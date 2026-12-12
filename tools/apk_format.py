@@ -167,3 +167,23 @@ def verify_alignment(path):
             alignment = 16384 if info.filename.endswith('.so') else 4
             if offset % alignment:
                 raise ValueError('Unaligned APK entry: ' + info.filename)
+
+
+def small_page_libraries(path):
+    """Report ARM64 ELF LOAD segments with alignment below 16 KiB."""
+    with zipfile.ZipFile(path) as archive:
+        for name in archive.namelist():
+            if not name.startswith('lib/arm64-v8a/') or not name.endswith('.so'):
+                continue
+            with archive.open(name) as stream:
+                header = stream.read(64)
+                if header[:6] != b'\x7fELF\x02\x01':
+                    raise ValueError('Expected little-endian ELF64: ' + name)
+                offset = struct.unpack_from('<Q', header, 32)[0]
+                size, count = struct.unpack_from('<HH', header, 54)
+                stream.seek(offset)
+                for _ in range(count):
+                    segment = stream.read(size)
+                    if struct.unpack_from('<I', segment)[0] == 1 and struct.unpack_from('<Q', segment, 48)[0] < 16384:
+                        yield name
+                        break

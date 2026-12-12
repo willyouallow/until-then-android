@@ -2,9 +2,10 @@
 
 English · [Русский](README.ru.md)
 
-**Version 1.1.0 uses a new package and signing key.** It installs beside v1.0.0,
-and does not update or automatically import data from that old app. Keep the old
-installation if you need its progress. [Download the new release](https://github.com/willyouallow/until-then-android/releases/tag/v1.1.0).
+**Local build 1.6 (versionCode 12)** uses the same package and signing
+certificate as versions 1.1–1.5. Save your progress and export a ZIP backup
+before updating in place. The launcher checks the existing import on startup.
+Version 1.0 uses a separate package. See [migration instructions](docs/MIGRATION.md).
 
 An Android Godot 4.1.4 host for your own PC copy of Until Then. Install a signed
 APK, select the original `UntilThen.pck` with Android's document picker, and wait
@@ -17,6 +18,7 @@ are excluded by default. Godot executes the scripts from the user's PCK.
 ## Requirements
 
 - Android 7.0+ / API 24, arm64, Vulkan 1.0.
+- The engine ELF uses 4 KiB alignment. Devices with 16 KiB pages remain unverified.
 - An original PCK from a supported PC release.
 - About 3.5 GB free for the private imported copy, in addition to the source file.
   Replacing an import temporarily retains both the old and incoming private packs.
@@ -30,7 +32,7 @@ differ and are rejected before patch writes when they do not match the profile.
 1. Copy your original PC `UntilThen.pck` to the phone.
 2. Install a signed APK and choose **Select UntilThen.pck**.
 3. Select the pack and wait for copying and patch installation.
-4. The engine starts after successful verification.
+4. Tap **Start game** after verification.
 
 The original remains untouched. Interrupted imports can resume after checking the
 entire existing prefix. Cancellation keeps a partial copy. Installation errors do
@@ -42,7 +44,7 @@ select your original PCK again.
 ## Saves and settings
 
 The launcher's **Saves & settings** menu imports and exports ZIP backups without
-root. It includes `savegame.res`, its backup, `settings.res`, `input.res` and
+root. It includes `savegame.res`, its backup, `settings.res`, `input.res`, `touch_controls.cfg` and
 `store/` scene state. PCKs, game scripts and caches are excluded. You can also
 import a ZIP of your PC save-directory contents with `savegame.res` at the ZIP
 root. Save first and close the game before transferring a backup.
@@ -57,9 +59,12 @@ backup. On a normal phone its private data cannot be extracted by the new app;
 this feature cannot provide automatic migration from that old installation.
 Use an existing accessible backup or PC saves. See [migration instructions](docs/MIGRATION.md).
 
-Touch controls include a D-pad/stick, A/B/X/Y, LB/RB, SKIP, pause and 4K rhythm
-mode. Input is released on focus loss, resizing and mode changes. Android receives
-controller navigation and a virtual cursor without a physical controller.
+## Touch controls
+
+New installations use a fixed controller. The top-left sliders button opens
+[layout settings](docs/TOUCH_CONTROLS.md) for adaptive controls, rhythm pads,
+mirroring, opacity and placement. Upgrades keep your saved profile. Hold A to
+type in chat and press again to send. The right stick moves the virtual cursor.
 
 Game-phone cleanup and FMOD volume/pause/listener synchronization have been fixed.
 See [test results](docs/TEST_RESULTS.ru.md) for actual checks and remaining limits.
@@ -85,5 +90,3 @@ People installing the final APK only need their original PCK.
 
 Until Then belongs to Polychroma Games. This project is unaffiliated. Launcher
 code uses the [MIT license](LICENSE); it does not license the game or its content.
-
-See [adaptive touch controls](docs/TOUCH_CONTROLS.md) for the v1.4 candidate layout and settings.

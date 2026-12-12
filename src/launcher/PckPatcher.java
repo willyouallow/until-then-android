@@ -28,39 +28,57 @@ public final class PckPatcher implements Closeable {
   public final int count;
 
   public PckPatcher(File path) throws IOException {
+    this(path, null);
+  }
+
+  // Keep the entire index only for callers that need arbitrary archive paths.
+  PckPatcher(File path, Set<String> targets) throws IOException {
     this.path = path;
     file = new RandomAccessFile(path, "rw");
-    try {
-      if (file.length() < 100 || u32() != 0x43504447 || u32() != 2)
+    try (DataInputStream index =
+        new DataInputStream(new BufferedInputStream(new FileInputStream(path), 128 << 10))) {
+      long length = file.length();
+      if (length < 100 || u32(index) != 0x43504447 || u32(index) != 2)
         throw new IOException("Expected a Godot format-2 PCK.");
-      int major = u32(), minor = u32();
-      u32();
-      if (major != 4 || minor != 1 || u32() != 0)
+      int major = u32(index), minor = u32(index);
+      u32(index);
+      if (major != 4 || minor != 1 || u32(index) != 0)
         throw new IOException("Expected an unencrypted Godot 4.1 PCK.");
-      fileBase = u64();
-      file.skipBytes(64);
-      count = u32();
-      if (count < 1 || count > 1000000 || fileBase < 100 || fileBase > file.length())
+      fileBase = u64(index);
+      index.readFully(new byte[64]);
+      count = u32(index);
+      if (count < 1 || count > 1000000 || fileBase < 100 || fileBase > length)
         throw new IOException("Invalid PCK index.");
+      Set<String> seen = targets == null ? null : new HashSet<>();
+      long position = 100;
+      byte[] raw = new byte[256], md5 = new byte[16];
       for (int i = 0; i < count; i++) {
-        int n = u32();
+        int n = u32(index);
         if (n < 1 || n > 65536) throw new IOException("Invalid PCK path.");
-        byte[] raw = new byte[n];
-        file.readFully(raw);
+        position += 4 + n;
+        if (position > fileBase - 36) throw new IOException("Overlapping PCK index.");
+        if (raw.length < n) raw = new byte[n];
+        index.readFully(raw, 0, n);
         while (n > 0 && raw[n - 1] == 0) n--;
         String name = new String(raw, 0, n, StandardCharsets.UTF_8);
-        Entry e = new Entry();
-        e.record = file.getFilePointer();
-        e.offset = u64() + fileBase;
-        e.size = u64();
-        e.md5 = new byte[16];
-        file.readFully(e.md5);
-        e.flags = u32();
-        if (e.offset < fileBase || e.size < 0 || e.offset > file.length() - e.size)
+        long offset = u64(index) + fileBase, size = u64(index);
+        index.readFully(md5);
+        int flags = u32(index);
+        if (offset < fileBase || size < 0 || offset > length - size)
           throw new IOException("Entry outside PCK: " + name);
-        if (entries.put(name, e) != null) throw new IOException("Duplicate PCK entry: " + name);
+        if (seen != null ? !seen.add(name) : entries.containsKey(name))
+          throw new IOException("Duplicate PCK entry: " + name);
+        if (targets == null || targets.contains(name)) {
+          Entry e = new Entry();
+          e.record = position;
+          e.offset = offset;
+          e.size = size;
+          e.md5 = md5.clone();
+          e.flags = flags;
+          entries.put(name, e);
+        }
+        position += 36;
       }
-      if (file.getFilePointer() > fileBase) throw new IOException("Overlapping PCK index.");
     } catch (Throwable ex) {
       file.close();
       if (ex instanceof IOException) throw (IOException) ex;
@@ -68,12 +86,12 @@ public final class PckPatcher implements Closeable {
     }
   }
 
-  private int u32() throws IOException {
-    return Integer.reverseBytes(file.readInt());
+  private static int u32(DataInputStream index) throws IOException {
+    return Integer.reverseBytes(index.readInt());
   }
 
-  private long u64() throws IOException {
-    return Long.reverseBytes(file.readLong());
+  private static long u64(DataInputStream index) throws IOException {
+    return Long.reverseBytes(index.readLong());
   }
 
   public boolean hasEntry(String name) {

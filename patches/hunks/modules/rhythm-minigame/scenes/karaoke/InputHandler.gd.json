@@ -1,0 +1,1 @@
+{"file":"modules/rhythm-minigame/scenes/karaoke/InputHandler.gd","hunks":[{"line":10,"del":1,"ins":["\tif (event is InputEventKey or event is InputEventJoypadButton) and not event.is_echo():"]}]}

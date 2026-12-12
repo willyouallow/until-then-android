@@ -8,7 +8,7 @@ selects their original PC PCK; these development steps are not required on their
 
 - JDK 17 or newer.
 - `android.jar` from Android SDK platform 34.
-- `r8.jar` from Google's R8 distribution (tested: 8.3.37).
+- `r8.jar` from Google's R8 distribution (1.6 built with 8.9.27, earlier builds used 8.3.37).
 - `apksigner.jar` from Android SDK Build Tools 34.
 - Python 3.10+.
 - For host tests only: `org.json:json:20231013` JAR. Android supplies its own JSON API.
@@ -48,7 +48,7 @@ The installer's hash checks must not be disabled to accept a changed patch.
 ## APK
 
 ```sh
-python tools/build_apk.py --tools-dir "$SDK_JARS"   --output build/UntilThen-fixed-unsigned.apk
+python tools/build_apk.py --tools-dir "$SDK_JARS" --version-code 12 --version-name 1.6 --output build/UntilThen-fixed-unsigned.apk
 ```
 
 The default release application ID is `com.polychroma.untilport`. It is separate
@@ -56,8 +56,8 @@ from v1.0.0 (`com.polychroma.untilthen`) because its old signing key is unavaila
 All `src/launcher/*.java` files are compiled. The new DEX replaces the base's
 launcher-only `classes3.dex`. The script verifies that the two engine DEX files,
 resources and other native libraries retain identical bytes, checks APK CRCs and ZIP
-alignment, raises minSdk to 24 and increments versionCode. Use `--version-code 7 --version-name 1.1` to set the release metadata explicitly. The display name must
-have the same encoded length as the base APK (`1.0` → `1.1`). Broad storage
+alignment, raises minSdk to 24 and increments versionCode. Use `--version-code 12 --version-name 1.6` to reproduce the local 1.6 metadata. For a subsequent release choose a higher code and update the version name. The display name must
+have the same encoded length as the base APK (`1.6` → `1.7`). Broad storage
 permissions are removed: import uses Android's document picker.
 
 `tools/native_patches.py` also fixes the supplied ARM64 `libinkcpp.so`: shared
@@ -82,7 +82,7 @@ Published v1.1.0 signing certificate SHA-256:
 
 ```sh
 # Set UNTIL_KS_PASS locally, without committing it or writing it into scripts.
-python tools/build_apk.py --tools-dir "$SDK_JARS" --version-code 7 --version-name 1.1 --keystore /private/path/release-v2.p12 --alias untilthen --output build/UntilThen-Loader.apk
+python tools/build_apk.py --tools-dir "$SDK_JARS" --version-code 12 --version-name 1.6 --keystore /private/path/release-v2.p12 --alias untilthen --output build/UntilThen-Loader.apk
 ```
 
 Signing is followed by `apksigner verify` and another alignment check. Alignment
@@ -149,7 +149,7 @@ python tools/check_native_ink.py --apk UntilThen-Loader.apk --pck /path/to/Until
 The test extracts native libraries only under `build/`, opens the PCK read-only,
 and checks shared flags/counters, separate globals and stories without globals.
 
-Native engine libraries are not rebuilt; the Ink fix is the only intentional
+Native engine libraries are not rebuilt, and the Ink fix is the only intentional
 native byte change. ZIP alignment alone does not establish support for
 Android devices with 16 KB memory pages.
 
@@ -164,3 +164,26 @@ resources. On Android, `--android-libs /path/to/libraries` invokes a native Godo
 binary through Android's loader. See [TOUCH_CONTROLS.md](TOUCH_CONTROLS.md) for
 coverage and the difference between headless checks and installed-game testing.
 Touch preferences (`touch_controls.cfg`) are included in ZIP backups.
+
+
+## Release checks for 1.6
+
+Run the Java suite first. Test the original PCK and upgrades from prior
+schema-1 bundles on the same disposable copy. Repeat `--upgrade-from` as needed.
+
+```sh
+python tools/check_real_pack.py --pck "$PCK" --json "$JSON_JAR" --upgrade-from "$PREVIOUS_BUNDLE"
+python tools/check_scripts.py --pck build/real-test.pck
+python tools/check_touch.py --godot "$GODOT" --patched-pck build/real-test.pck
+python tools/check_native_ink.py --require-fixed --apk UntilThen-Loader.apk --pck "$PCK"
+```
+
+The optional grammar check uses gdtoolkit and lark. The Ink check requires
+Android ARM64. The touch tests extract only local fixtures into a temporary
+directory. The synthetic runtime probe excludes those game fixtures. Godot 4.1
+desktop headless needs a test subclass to forward parsed events into the
+viewport. The shipping overlay uses the engine's normal dispatch.
+
+The builder reports ELF LOAD alignment below 16 KiB separately from ZIP
+alignment. The current `libgodot_android.so` reports 4096 bytes. Native
+16 KiB support needs a compatible engine build and device validation.
