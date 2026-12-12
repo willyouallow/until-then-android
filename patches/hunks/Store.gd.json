@@ -1,0 +1,1 @@
+{"file":"Store.gd","hunks":[{"line":30,"del":0,"ins":["\t# Reapply saved phone/story state when a scene loads after a language change.","\t_last_loaded_scene_id = \"\""]}]}

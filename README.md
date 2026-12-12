@@ -85,3 +85,5 @@ People installing the final APK only need their original PCK.
 
 Until Then belongs to Polychroma Games. This project is unaffiliated. Launcher
 code uses the [MIT license](LICENSE); it does not license the game or its content.
+
+See [adaptive touch controls](docs/TOUCH_CONTROLS.md) for the v1.4 candidate layout and settings.

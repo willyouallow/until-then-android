@@ -12,7 +12,7 @@ public final class SaveTransfer {
   public static final int COUNT_LIMIT = 4096;
   private static final String MANIFEST = "untilthen-backup.json";
   private static final String[] ROOT_FILES = {
-    "savegame.res", "savegame.bak.res", "settings.res", "input.res"
+    "savegame.res", "savegame.bak.res", "settings.res", "input.res", "touch_controls.cfg"
   };
 
   private SaveTransfer() {}

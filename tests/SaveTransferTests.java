@@ -127,6 +127,7 @@ public final class SaveTransferTests {
     put(source, "savegame.bak.res", "previous scene");
     put(source, "settings.res", "new settings");
     put(source, "input.res", "controls");
+    put(source, "touch_controls.cfg", "[touch]\nopacity=0.32\n");
     put(source, "store/2.5a/story.json", "new story");
     put(source, "UntilThen.pck", "never export game");
     put(source, "shader_cache/secret", "cache");
@@ -136,10 +137,15 @@ public final class SaveTransferTests {
     put(target, "shader_cache/keep", "keep");
     byte[] archive = exported(source);
     int count = SaveTransfer.importData(target, new ByteArrayInputStream(archive));
-    check(count == 5, "Backup file count");
+    check(count == 6, "Backup file count");
     for (String name :
         new String[] {
-          "savegame.res", "savegame.bak.res", "settings.res", "input.res", "store/2.5a/story.json"
+          "savegame.res",
+          "savegame.bak.res",
+          "settings.res",
+          "input.res",
+          "touch_controls.cfg",
+          "store/2.5a/story.json"
         }) check(get(target, name).equals(get(source, name)), "Round trip mismatch: " + name);
     check(!new File(target, "store/1.1a/stale.json").exists(), "Old scene state not replaced");
     check(

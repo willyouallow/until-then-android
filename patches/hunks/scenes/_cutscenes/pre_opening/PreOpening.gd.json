@@ -1,0 +1,1 @@
+{"file":"scenes/_cutscenes/pre_opening/PreOpening.gd","hunks":[{"line":17,"del":1,"ins":["\tif Game.first_run and OS.get_name() != \"Android\":"]}]}

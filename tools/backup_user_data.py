@@ -13,7 +13,7 @@ import re
 import tempfile
 import zipfile
 
-ROOT_FILES = ('savegame.res', 'savegame.bak.res', 'settings.res', 'input.res')
+ROOT_FILES = ('savegame.res', 'savegame.bak.res', 'settings.res', 'input.res', 'touch_controls.cfg')
 
 def backup(source, output):
     source = source.resolve(strict=True)

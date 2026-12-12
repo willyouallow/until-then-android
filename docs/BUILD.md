@@ -152,3 +152,15 @@ and checks shared flags/counters, separate globals and stories without globals.
 Native engine libraries are not rebuilt; the Ink fix is the only intentional
 native byte change. ZIP alignment alone does not establish support for
 Android devices with 16 KB memory pages.
+
+## Touch overlay checks
+
+```sh
+python tools/check_touch.py --godot /path/to/godot
+```
+
+This runs the production overlay in an isolated synthetic project without game
+resources. On Android, `--android-libs /path/to/libraries` invokes a native Godot
+binary through Android's loader. See [TOUCH_CONTROLS.md](TOUCH_CONTROLS.md) for
+coverage and the difference between headless checks and installed-game testing.
+Touch preferences (`touch_controls.cfg`) are included in ZIP backups.

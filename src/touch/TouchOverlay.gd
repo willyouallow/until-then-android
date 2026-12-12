@@ -11,54 +11,81 @@ class TouchOverlayLayer extends CanvasLayer:
 
 	func trigger_back_or_pause():
 		if hud != null:
-			hud.pulse_joy_button(JOY_BUTTON_START)
+			hud.go_back()
 
 
 class TouchOverlayControl extends Control:
+	# Only our virtual events use this device. They never register a joypad.
 	const CFG_PATH = "user://touch_controls.cfg"
-	const OPACITY_LEVELS = [0.45, 0.70, 0.24]
 	const REPEAT_DELAY = 0.32
 	const REPEAT_INTERVAL = 0.06
+	const INK = Color(0.91, 0.90, 0.87)
+	const ACCENT = Color(0.80, 0.73, 0.58)
+	const GROUP_NAMES = {"move": "Movement", "action": "Action", "extras": "Extra buttons", "cursor": "Scroll stick", "rhythm": "Rhythm pads"}
 
 	var ui_visible := true
-	var dpad_mode := true
-	var rhythm_mode := false
-	var auto_rhythm := false
-	var opacity_idx := 0
-	var base_alpha := 0.45
-
-	var vp_size := Vector2(1560.0, 720.0)
-
-	# Left stick state
+	var base_alpha := 0.48
+	var control_scale := 1.0
+	var left_handed := false
+	var movement_style := 0 # Auto, stick, four directions, horizontal rocker.
+	var layout_profile := 0 # Adaptive, complete controller, rhythm.
+	var show_next := false
+	var positions := {}
+	var context := "story"
+	var vertical_movement := false
+	var controller_connected := false
+	var vp_size := Vector2(1280.0, 720.0)
+	var safe_rect := Rect2(Vector2.ZERO, vp_size)
+	var unit := 1.0
+	var buttons := {}
+	var finger_btn := {}
+	var finger_kind := {}
+	var btn_pressed_count := {}
+	var _owned_move_dirs := {}
+	var _action_owners := {}
+	# Keep ownership until UP even if a scene/layout changes under a held finger.
+	var _consumed_fingers := {}
+	var _swallow_mouse_release := false
 	var lstick_finger := -1
 	var lstick_origin := Vector2.ZERO
 	var lstick_current := Vector2.ZERO
 	var lstick_vec := Vector2.ZERO
 	var _lstick_nav_dir := ""
-
-	# Right mini-stick state (for c_rstick_* scrolling / carousels / lab board)
 	var rstick_finger := -1
 	var rstick_origin := Vector2.ZERO
 	var rstick_current := Vector2.ZERO
 	var rstick_vec := Vector2.ZERO
-
-	# Button definitions rebuilt on resize: id -> Dictionary
-	var buttons := {}
-	# finger_index -> button_id
-	var finger_btn := {}
-	# button_id -> press_count
-	var btn_pressed_count := {}
-	var _owned_move_dirs := {}
-
-	# Emulated mouse guard (prevents Android mouse-from-touch from stealing/clearing GUI focus!)
-	var _swallow_mouse_release := false
-
-	# Hold-to-repeat for directional navigation & sliders ("up", "down", "left", "right")
 	var _held_nav_dir := ""
 	var _held_nav_timer := 0.0
 	var _held_nav_repeating := false
-
-	var _rhythm_check_timer := 0.0
+	var _context_timer := 0.0
+	var _prefs_timer := -1.0
+	var _cache_dirty := true
+	var _cached_scene: Node
+	var _speech_nodes: Array = []
+	var _thought_nodes: Array = []
+	var _walkers: Array = []
+	var _minigames: Array = []
+	var _rhythm_nodes: Array = []
+	var _typing_nodes: Array = []
+	var _skip_nodes: Array = []
+	var _menu_nodes: Array = []
+	var _skip_action := ""
+	var _source_info := {}
+	var _primary_text := ""
+	var _phone_stage := ""
+	var _typing_target: Node
+	var _panel: Control
+	var _settings_scroll: ScrollContainer
+	var _settings_was_paused := false
+	var _settings_focus: Control
+	var _modal_active := false
+	var _editing := false
+	var _editor_context := "explore"
+	var _edit_before := {}
+	var _edit_finger := -1
+	var _edit_group := ""
+	var _edit_offset := Vector2.ZERO
 
 	func _init():
 		mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -67,308 +94,639 @@ class TouchOverlayControl extends Control:
 	func _ready():
 		_load_prefs()
 		get_viewport().size_changed.connect(_rebuild_layout)
-		_rebuild_layout()
+		Input.joy_connection_changed.connect(_on_joy_connection_changed)
+		get_tree().node_added.connect(_on_node_added)
+		get_tree().node_removed.connect(_on_node_removed)
+		_refresh_controller()
+		_refresh_context()
+
+	func _ru() -> bool:
+		var locale := TranslationServer.get_locale()
+		return locale.begins_with("ru") or (locale.is_empty() and OS.get_locale_language() == "ru")
+
+	func _t(en: String, ru: String) -> String:
+		return ru if _ru() else en
+
+	func _number(value, fallback: float, low: float, high: float) -> float:
+		if not (value is int or value is float) or not is_finite(float(value)):
+			return fallback
+		return clampf(float(value), low, high)
 
 	func _load_prefs():
 		var cfg := ConfigFile.new()
-		if cfg.load(CFG_PATH) == OK:
-			ui_visible = cfg.get_value("touch", "visible", true)
-			dpad_mode = cfg.get_value("touch", "dpad_mode", true)
-			opacity_idx = clampi(int(cfg.get_value("touch", "opacity_idx", 0)), 0, OPACITY_LEVELS.size() - 1)
-			base_alpha = OPACITY_LEVELS[opacity_idx]
+		if cfg.load(CFG_PATH) != OK:
+			return
+		ui_visible = cfg.get_value("touch", "visible", true) == true
+		var old_levels := [0.45, 0.70, 0.24]
+		var old_idx := int(_number(cfg.get_value("touch", "opacity_idx", 0), 0, 0, 2))
+		base_alpha = _number(cfg.get_value("touch", "opacity", old_levels[old_idx]), 0.48, 0.15, 0.90)
+		control_scale = _number(cfg.get_value("touch", "scale", 1.0), 1.0, 0.75, 1.40)
+		left_handed = cfg.get_value("touch", "left_handed", false) == true
+		movement_style = int(_number(cfg.get_value("touch", "movement", 0), 0, 0, 3))
+		# Migrate the old explicit analog-stick preference without losing it.
+		if not cfg.has_section_key("touch", "movement") and cfg.get_value("touch", "dpad_mode", true) == false:
+			movement_style = 1
+		layout_profile = int(_number(cfg.get_value("touch", "profile", 0), 0, 0, 2))
+		show_next = cfg.get_value("touch", "show_next", false) == true
+		var stored = cfg.get_value("touch", "positions", {})
+		if stored is Dictionary:
+			for key in stored:
+				var point = stored[key]
+				if key is String and key.length() < 64 and point is Vector2 and point.is_finite():
+					positions[key] = point.clamp(Vector2.ZERO, Vector2.ONE)
 
 	func _save_prefs():
 		var cfg := ConfigFile.new()
+		cfg.set_value("touch", "version", 2)
 		cfg.set_value("touch", "visible", ui_visible)
-		cfg.set_value("touch", "dpad_mode", dpad_mode)
-		cfg.set_value("touch", "opacity_idx", opacity_idx)
-		cfg.save(CFG_PATH)
+		cfg.set_value("touch", "opacity", base_alpha)
+		cfg.set_value("touch", "scale", control_scale)
+		cfg.set_value("touch", "left_handed", left_handed)
+		cfg.set_value("touch", "movement", movement_style)
+		cfg.set_value("touch", "profile", layout_profile)
+		cfg.set_value("touch", "show_next", show_next)
+		cfg.set_value("touch", "positions", positions)
+		# A killed game must not leave a half-written configuration.
+		if cfg.save(CFG_PATH + ".tmp") == OK:
+			DirAccess.rename_absolute(CFG_PATH + ".tmp", CFG_PATH)
+		_prefs_timer = -1.0
+
+	func _prefs_changed():
+		_prefs_timer = 0.4
+		_rebuild_layout()
+
+	func _on_node_added(node: Node):
+		if node == self or is_ancestor_of(node):
+			return
+		var script = node.get_script()
+		if not script is GDScript:
+			return
+		var path: String = script.resource_path.to_lower()
+		# Notes and effects can be spawned every frame. Rescan only for a new
+		# script or a node which can actually change the interaction context.
+		if not _source_info.has(path) or _source_info[path][0] or "speechbubble" in path or "thoughtbubble" in path or "choicetextfield" in path or "rhythm" in path or "minigame" in path or path.ends_with("/mainmenu/mainmenu.gd"):
+			_cache_dirty = true
+
+	func _on_node_removed(node: Node):
+		if node in _speech_nodes or node in _thought_nodes or node in _minigames or node in _rhythm_nodes or node in _typing_nodes or node in _skip_nodes or node in _menu_nodes:
+			_cache_dirty = true
+		for walker in _walkers:
+			if walker[0] == node:
+				_cache_dirty = true
+				break
+
+	func _on_joy_connection_changed(_device: int, _connected: bool):
+		# Release touches immediately, before the first physical-pad button.
+		if _connected:
+			_set_controller_connected(true)
+		call_deferred("_refresh_controller")
+
+	func _refresh_controller():
+		_set_controller_connected(not Input.get_connected_joypads().is_empty())
+
+	func _set_controller_connected(connected: bool):
+		if connected == controller_connected:
+			return
+		_release_all_inputs()
+		controller_connected = connected
+		if connected and _modal_active:
+			_close_settings()
+		visible = not connected
+		_rebuild_layout()
 
 	func _process(delta: float):
-		# Directional auto-repeat for menu scrolling and Settings sliders
+		if _prefs_timer >= 0.0:
+			_prefs_timer -= delta
+			if _prefs_timer <= 0.0:
+				_save_prefs()
 		if _held_nav_dir != "":
 			_held_nav_timer += delta
-			if not _held_nav_repeating:
-				if _held_nav_timer >= REPEAT_DELAY:
-					_held_nav_repeating = true
-					_held_nav_timer = 0.0
-					_pulse_nav_echo(_held_nav_dir)
-			elif _held_nav_timer >= REPEAT_INTERVAL:
+			if not _held_nav_repeating and _held_nav_timer >= REPEAT_DELAY:
+				_held_nav_repeating = true
 				_held_nav_timer = 0.0
 				_pulse_nav_echo(_held_nav_dir)
+			elif _held_nav_repeating and _held_nav_timer >= REPEAT_INTERVAL:
+				_held_nav_timer = 0.0
+				_pulse_nav_echo(_held_nav_dir)
+		_context_timer += delta
+		if _context_timer >= 0.12:
+			_context_timer = 0.0
+			_refresh_controller()
+			if not _modal_active:
+				_refresh_context()
 
-		_rhythm_check_timer += delta
-		if _rhythm_check_timer >= 0.6:
-			_rhythm_check_timer = 0.0
-			var cur_vp := get_viewport_rect().size
-			if cur_vp.x > 100.0 and cur_vp != vp_size:
-				_rebuild_layout()
-			var found_rhythm := false
-			if not Game.paused:
-				found_rhythm = _detect_rhythm_scene(get_tree().current_scene)
-			if found_rhythm != auto_rhythm:
-				_release_all_inputs()
-				auto_rhythm = found_rhythm
-				_rebuild_layout()
-
-	func _detect_rhythm_scene(n: Node) -> bool:
-		if n == null:
+	func _node_visible(node: Node) -> bool:
+		if not is_instance_valid(node) or not node.is_inside_tree() or node.is_queued_for_deletion():
 			return false
-		var sp := n.scene_file_path
-		if sp != "" and sp.begins_with("res://modules/rhythm-minigame/"):
-			if n is CanvasItem and not n.is_visible_in_tree():
+		var parent = node
+		while parent != null:
+			if parent is CanvasItem and not parent.visible:
 				return false
-			if n is Node3D and not n.is_visible_in_tree():
+			if parent is CanvasLayer and not parent.visible:
 				return false
-			return true
-		for c in n.get_children():
-			if _detect_rhythm_scene(c):
+			if parent is Node3D and not parent.visible:
+				return false
+			parent = parent.get_parent()
+		return true
+
+	func _focus_active(node: Node) -> bool:
+		var focus = node.get("focus") if "focus" in node else node.get_node_or_null("Focus")
+		return not is_instance_valid(focus) or ("active" in focus and focus.active)
+
+	func _cache_nodes(node: Node):
+		if node == self or node == get_parent():
+			return
+		var script = node.get_script()
+		if script is GDScript:
+			var path: String = script.resource_path.to_lower()
+			if path.ends_with("/speechbubble/speechbubble.gd"):
+				_speech_nodes.append(node)
+			elif path.ends_with("/thoughtbubble/thoughtbubble.gd"):
+				_thought_nodes.append(node)
+			elif path.ends_with("/chatscreen/choicetextfield.gd"):
+				_typing_nodes.append(node)
+			elif path.ends_with("/scenes/_cutscenes/skiphint.gd") or path.ends_with("/components/animationplayer/skiphint.gd"):
+				_skip_nodes.append(node)
+			elif path.ends_with("/ui/screens/game/mainmenu/mainmenu.gd"):
+				# The opening bedroom embeds its main menu inside a gameplay scene.
+				_menu_nodes.append(node)
+			elif path.ends_with("/rhythmservice.gd") or path.ends_with("/karaoke/inputhandler.gd"):
+				_rhythm_nodes.append(node)
+			elif ("minigame" in path and not "controller" in path and not "/rhythm-minigame/" in path) or path.ends_with("/binoculars.gd"):
+				_minigames.append(node)
+			if not _source_info.has(path):
+				var source: String = script.source_code
+				_source_info[path] = ["move_left" in source and "move_right" in source and "focus.active" in source and "Input." in source, "move_up" in source and "move_down" in source]
+			var info: Array = _source_info[path]
+			if info[0] and not "minigame" in path and ("focus" in node or node.get_node_or_null("Focus") != null):
+				_walkers.append([node, info[1]])
+		for child in node.get_children():
+			_cache_nodes(child)
+
+	func _rescan():
+		_speech_nodes.clear()
+		_thought_nodes.clear()
+		_walkers.clear()
+		_minigames.clear()
+		_rhythm_nodes.clear()
+		_typing_nodes.clear()
+		_skip_nodes.clear()
+		_menu_nodes.clear()
+		_cached_scene = get_tree().current_scene
+		_cache_nodes(get_tree().root)
+		_cache_dirty = false
+
+	func _dialogue_active() -> bool:
+		for node in _speech_nodes:
+			if not _node_visible(node):
+				continue
+			var state = node.get("_state")
+			if is_instance_valid(state) and ("dlg_text" in state or "choices" in state or "chosen_idx" in state):
+				return true
+		for node in _thought_nodes:
+			if not _node_visible(node) or not _focus_active(node):
+				continue
+			var state = node.get("_state")
+			if is_instance_valid(state) and ("dlg_text" in state or ("into" in state and state.into)):
 				return true
 		return false
 
+	func _rhythm_active() -> bool:
+		for node in _rhythm_nodes:
+			if not _node_visible(node):
+				continue
+			if node.has_method("is_playing") and node.is_playing():
+				return true
+			if not node.has_method("is_playing"):
+				# Karaoke uses a different, key-event based chart implementation.
+				return true
+		return false
+
+	func _minigame_active() -> bool:
+		for node in _minigames:
+			if not _node_visible(node) or not _focus_active(node):
+				continue
+			if "_game_started" in node and not node._game_started:
+				continue
+			if node is CanvasItem or node is Node3D or "_game_started" in node:
+				return true
+		return false
+
+	func _phone_state() -> String:
+		_typing_target = null
+		if not Utils.is_phone_active:
+			return ""
+		for node in _typing_nodes:
+			if not _node_visible(node):
+				continue
+			var state = node.get("state")
+			if not is_instance_valid(state):
+				continue
+			_typing_target = node
+			if state.has_method("_has_keystroke") or state.has_method("_next"):
+				return "typing"
+			if "is_erasing" in state:
+				return "erase"
+			if "compose_mode" in state and "type_str" in state:
+				return "send"
+		return ""
+
+	func _select_context(facts: Dictionary) -> String:
+		if facts.get("menu", false):
+			return "menu"
+		if facts.get("cutscene", false):
+			return "cutscene"
+		if layout_profile == 1:
+			return "full"
+		if layout_profile == 2:
+			return "rhythm"
+		if facts.get("dialogue", false):
+			return "dialogue"
+		if facts.get("phone", false):
+			return "phone"
+		if facts.get("rhythm", false):
+			return "rhythm"
+		if facts.get("minigame", false):
+			return "full"
+		if facts.get("explore", false):
+			return "explore"
+		return "story"
+
+	func _action_label() -> String:
+		var handler = Service.of("InteractiveAreaHandler")
+		if is_instance_valid(handler) and "_last_active" in handler:
+			var target = handler._last_active
+			if is_instance_valid(target):
+				var text = target.get("text")
+				if text is String and not text.is_empty():
+					return tr(text)
+				match int(target.get("preset")):
+					2: return _t("Look", "Осмотреть")
+					3: return _t("Talk", "Говорить")
+					4, 5, 6, 7: return _t("Go", "Перейти")
+		return _t("Interact", "Действие")
+
+	func _menu_active() -> bool:
+		for node in _menu_nodes:
+			if _node_visible(node):
+				return true
+		return false
+
+	func _active_skip_action() -> String:
+		for node in _skip_nodes:
+			if not _node_visible(node):
+				continue
+			if "enabled" in node and node.enabled:
+				return "ui_cancel"
+			if "active" in node and node.active:
+				return "skip"
+		return ""
+
+	func _refresh_context():
+		if _cache_dirty or _cached_scene != get_tree().current_scene:
+			_rescan()
+		var scene = get_tree().current_scene
+		var path: String = scene.scene_file_path if is_instance_valid(scene) else ""
+		var handler = Service.of("InteractiveAreaHandler")
+		var explore: bool = is_instance_valid(handler) and handler.get("enabled") == true
+		var vertical := false
+		for entry in _walkers:
+			if _node_visible(entry[0]) and _focus_active(entry[0]):
+				explore = true
+				vertical = vertical or entry[1]
+		var stage := _phone_state()
+		var skip_action := _active_skip_action()
+		var navigator = Service.of("ScreenNavigator")
+		var phone_focused: bool = Utils.is_phone_active and is_instance_valid(navigator) and _focus_active(navigator)
+		var next_context := _select_context({
+			"menu": Game.paused or path.begins_with("res://ui/screens/Game/") or _menu_active(),
+			"cutscene": not skip_action.is_empty(),
+			"dialogue": _dialogue_active() and not FocusManager.is_focus_universal() and not phone_focused, "phone": Utils.is_phone_active,
+			"rhythm": _rhythm_active(), "minigame": _minigame_active(),
+			"explore": explore and FocusManager.is_focus_universal()
+		})
+		var label := _action_label()
+		var changed := next_context != context or vertical != vertical_movement or stage != _phone_stage or skip_action != _skip_action or buttons.is_empty()
+		context = next_context
+		vertical_movement = vertical
+		_phone_stage = stage
+		_skip_action = skip_action
+		_primary_text = label
+		if changed:
+			_rebuild_layout()
+		elif buttons.has("primary") and context == "explore" and buttons.primary.label != label:
+			buttons.primary.label = label
+			queue_redraw()
+
+	func _layout_context() -> String:
+		return _editor_context if _editing else context
+
+	func _is_rhythm_active() -> bool:
+		return _layout_context() == "rhythm"
+
+	func _stick_enabled() -> bool:
+		return (ui_visible or _editing) and _layout_context() in ["explore", "full"] and movement_style == 1
+
+	func _cursor_enabled() -> bool:
+		return (ui_visible or _editing) and _layout_context() == "full"
+
+	func _update_metrics():
+		var viewport_size := get_viewport_rect().size
+		if viewport_size.x > 100.0 and viewport_size.y > 100.0:
+			vp_size = viewport_size
+		size = vp_size
+		unit = vp_size.y / 720.0
+		safe_rect = Rect2(Vector2.ZERO, vp_size)
+		var physical := DisplayServer.get_display_safe_area()
+		if physical.size.x > 0 and physical.size.y > 0:
+			var transformed: Rect2 = get_viewport().get_screen_transform().affine_inverse() * Rect2(physical)
+			var clipped := safe_rect.intersection(transformed)
+			if clipped.size.x > vp_size.x * 0.5 and clipped.size.y > vp_size.y * 0.5:
+				safe_rect = clipped
+		safe_rect = safe_rect.grow(-16.0 * unit)
+		if is_instance_valid(_panel):
+			_panel.position = Vector2.ZERO
+			_panel.size = vp_size
+		if is_instance_valid(_settings_scroll):
+			_settings_scroll.custom_minimum_size = Vector2(minf(680.0 * unit, safe_rect.size.x - 56.0 * unit), safe_rect.size.y - 100.0 * unit)
+
+	func _group_center(group: String, fallback: Vector2, extent: Vector2) -> Vector2:
+		var key := _layout_context() + "/" + group
+		var point: Vector2 = positions.get(key, fallback)
+		if left_handed:
+			point.x = 1.0 - point.x
+		var center := safe_rect.position + point * safe_rect.size
+		var low := safe_rect.position + extent
+		var high := safe_rect.end - extent
+		return _clamp_center(center, low, high)
+
+	func _clamp_center(center: Vector2, low: Vector2, high: Vector2) -> Vector2:
+		# Vector2.min/max are unavailable in the shipped Godot 4.1.4 runtime.
+		return Vector2(clampf(center.x, minf(low.x, high.x), maxf(low.x, high.x)), clampf(center.y, minf(low.y, high.y), maxf(low.y, high.y)))
+
 	func _get_lstick_home() -> Vector2:
-		return Vector2(174.0, vp_size.y - 160.0)
+		var radius := 104.0 * unit * control_scale
+		return _group_center("move", Vector2(0.12, 0.78), Vector2.ONE * radius)
 
 	func _get_rstick_home() -> Vector2:
-		return Vector2(vp_size.x - 360.0, vp_size.y - 92.0)
+		return _group_center("cursor", Vector2(0.72, 0.85), Vector2.ONE * 60.0 * unit * control_scale)
+
+	func _add_button(id: String, group: String, center: Vector2, dimensions: Vector2, label: String = "", joy: int = -1, action: String = "", arrow: String = "", kind: String = "game"):
+		buttons[id] = {"id": id, "group": group, "center": center, "size": dimensions, "label": label, "joy_btn": joy, "extra_action": action, "arrow": arrow, "kind": kind, "draw": true}
 
 	func _rebuild_layout():
 		_release_all_inputs()
 		buttons.clear()
-		var rect_sz := get_viewport_rect().size
-		if rect_sz.x > 100.0 and rect_sz.y > 100.0:
-			vp_size = rect_sz
-		size = vp_size
-		var w := vp_size.x
-		var h := vp_size.y
-
-		# Top-left compact mini toolbar (clear of Settings tabs x=315..1225 and Main Menu TitleCard y>=64)
-		var top_y := 24.0
-		buttons["toggle_vis"] = _make_pill("toggle_vis", Vector2(36.0, top_y),  Vector2(52.0, 30.0), "HIDE" if ui_visible else "UI", Color(0.85, 0.90, 1.0), -1, "", "")
-		if not ui_visible:
+		_update_metrics()
+		if controller_connected:
 			queue_redraw()
 			return
-
-		buttons["opacity"] = _make_pill("opacity", Vector2(94.0, top_y),  Vector2(52.0, 30.0), "OPAC", Color(0.85, 0.90, 1.0), -1, "", "")
-		buttons["rhythm"]  = _make_pill("rhythm",  Vector2(148.0, top_y), Vector2(44.0, 30.0), "4K", Color(0.98, 0.72, 1.0) if _is_rhythm_active() else Color(0.85, 0.90, 1.0), -1, "", "")
-		buttons["mode"]    = _make_pill("mode",    Vector2(204.0, top_y), Vector2(56.0, 30.0), "STICK" if dpad_mode else "DPAD", Color(0.85, 0.90, 1.0), -1, "", "")
-		buttons["pause"]   = _make_pill("pause",   Vector2(270.0, top_y), Vector2(64.0, 30.0), "PAUSE", Color(1.0, 0.90, 0.70), JOY_BUTTON_START, "", "")
-
-		if _is_rhythm_active():
-			# 4 wide, low-latency arcade rhythm pads across the bottom + B/Back
-			var lane_w := minf(220.0, (w - 200.0) * 0.25)
-			var lane_h := 132.0
-			var start_x := (w - lane_w * 4.0 - 36.0) * 0.5 + lane_w * 0.5
-			var lane_y := h - 86.0
-			buttons["r_left"]  = _make_pill("r_left",  Vector2(start_x + (lane_w + 12.0) * 0.0, lane_y), Vector2(lane_w, lane_h), "", Color(0.45, 0.75, 1.0), JOY_BUTTON_LEFT_SHOULDER, "", "left")
-			buttons["r_down"]  = _make_pill("r_down",  Vector2(start_x + (lane_w + 12.0) * 1.0, lane_y), Vector2(lane_w, lane_h), "", Color(0.45, 0.95, 0.65), JOY_BUTTON_DPAD_DOWN, "", "down")
-			buttons["r_up"]    = _make_pill("r_up",    Vector2(start_x + (lane_w + 12.0) * 2.0, lane_y), Vector2(lane_w, lane_h), "", Color(1.0, 0.88, 0.40), JOY_BUTTON_Y, "", "up")
-			buttons["r_right"] = _make_pill("r_right", Vector2(start_x + (lane_w + 12.0) * 3.0, lane_y), Vector2(lane_w, lane_h), "", Color(1.0, 0.55, 0.55), JOY_BUTTON_RIGHT_SHOULDER, "", "right")
-			buttons["btn_b"]   = _make_circle("btn_b", Vector2(w - 58.0, h - 210.0), 34.0, "B", Color(0.98, 0.48, 0.48), JOY_BUTTON_B, "", "")
+		var u := unit
+		var s := u * control_scale
+		var top := safe_rect.position.y + 32.0 * u
+		if _editing:
+			_add_button("edit_cancel", "", Vector2(vp_size.x * 0.5 - 190 * u, top), Vector2(140, 56) * u, _t("Cancel", "Отмена"), -1, "", "", "utility")
+			_add_button("edit_reset", "", Vector2(vp_size.x * 0.5, top), Vector2(200, 56) * u, _t("Reset positions", "Сброс позиций"), -1, "", "", "utility")
+			_add_button("edit_done", "", Vector2(vp_size.x * 0.5 + 190 * u, top), Vector2(140, 56) * u, _t("Done", "Готово"), -1, "", "", "utility")
+		else:
+			_add_button("settings", "", Vector2(safe_rect.position.x + 32 * u, top), Vector2(60, 60) * u, "", -1, "", "settings", "utility")
+			if context == "cutscene":
+				# Available from the first intro frame, including with gameplay controls hidden.
+				var skip_joy := JOY_BUTTON_B if _skip_action == "ui_cancel" else -1
+				_add_button("cutscene_skip", "", Vector2(safe_rect.end.x - 96 * u, top), Vector2(184, 60) * u, _t("Skip intro", "Пропустить"), skip_joy, "skip" if _skip_action == "skip" else "")
+			else:
+				_add_button("pause", "", Vector2(safe_rect.end.x - 32 * u, top), Vector2(60, 60) * u, "", JOY_BUTTON_START, "", "pause")
+		if not ui_visible and not _editing:
 			queue_redraw()
 			return
-
-		# Left D-Pad buttons (when dpad_mode == true)
-		if dpad_mode:
-			var dc := _get_lstick_home()
-			var step := 68.0
-			var dr := 38.0
-			buttons["d_up"]    = _make_circle("d_up",    dc + Vector2(0, -step), dr, "", Color(0.85, 0.90, 1.0), JOY_BUTTON_DPAD_UP, "move_up", "up")
-			buttons["d_down"]  = _make_circle("d_down",  dc + Vector2(0, step),  dr, "", Color(0.85, 0.90, 1.0), JOY_BUTTON_DPAD_DOWN, "move_down", "down")
-			buttons["d_left"]  = _make_circle("d_left",  dc + Vector2(-step, 0), dr, "", Color(0.85, 0.90, 1.0), JOY_BUTTON_DPAD_LEFT, "move_left", "left")
-			buttons["d_right"] = _make_circle("d_right", dc + Vector2(step, 0),  dr, "", Color(0.85, 0.90, 1.0), JOY_BUTTON_DPAD_RIGHT, "move_right", "right")
-
-		# Right Action Diamond (A, B, X, Y)
-		var rc := Vector2(w - 172.0, h - 156.0)
-		var d_off := 74.0
-		var br := 40.0
-		buttons["btn_a"] = _make_circle("btn_a", rc + Vector2(0, d_off),  br + 3.0, "A", Color(0.38, 0.92, 0.56), JOY_BUTTON_A, "k_interact", "")
-		buttons["btn_b"] = _make_circle("btn_b", rc + Vector2(d_off, 0),  br,       "B", Color(0.98, 0.48, 0.48), JOY_BUTTON_B, "", "")
-		buttons["btn_x"] = _make_circle("btn_x", rc + Vector2(-d_off, 0), br,       "X", Color(0.45, 0.72, 1.00), JOY_BUTTON_X, "", "")
-		buttons["btn_y"] = _make_circle("btn_y", rc + Vector2(0, -d_off), br,       "Y", Color(1.00, 0.85, 0.35), JOY_BUTTON_Y, "", "")
-
-		# True Shoulder Buttons (LB = JOY_BUTTON_LEFT_SHOULDER, RB = JOY_BUTTON_RIGHT_SHOULDER) & Skip
-		buttons["btn_lb"]   = _make_pill("btn_lb",   rc + Vector2(-84.0, -144.0), Vector2(68.0, 36.0), "LB",   Color(0.82, 0.88, 1.00), JOY_BUTTON_LEFT_SHOULDER, "", "")
-		buttons["btn_skip"] = _make_pill("btn_skip", rc + Vector2(0.0, -144.0),   Vector2(74.0, 36.0), "SKIP", Color(0.95, 0.85, 0.60), -2, "skip_text", "")
-		buttons["btn_rb"]   = _make_pill("btn_rb",   rc + Vector2(84.0, -144.0),  Vector2(68.0, 36.0), "RB",   Color(0.82, 0.88, 1.00), JOY_BUTTON_RIGHT_SHOULDER, "", "")
-
+		var mode := _layout_context()
+		if mode == "rhythm":
+			var lane_w := minf(210.0 * s, (safe_rect.size.x - 48.0 * u) / 4.0 - 12.0 * u)
+			var row_size := Vector2((lane_w + 12.0 * u) * 4.0 - 12.0 * u, 112.0 * s)
+			var center := _group_center("rhythm", Vector2(0.5, 0.86), row_size * 0.5)
+			var arrows := ["left", "down", "up", "right"]
+			var joys := [JOY_BUTTON_LEFT_SHOULDER, JOY_BUTTON_DPAD_DOWN, JOY_BUTTON_Y, JOY_BUTTON_RIGHT_SHOULDER]
+			for i in range(4):
+				_add_button("r_" + arrows[i], "rhythm", center + Vector2((i - 1.5) * (lane_w + 12.0 * u), 0), Vector2(lane_w, row_size.y), "", joys[i], "", arrows[i], "rhythm")
+		elif mode in ["explore", "full"]:
+			var home := _get_lstick_home()
+			if not _stick_enabled():
+				var rocker := movement_style == 3 or (movement_style == 0 and mode == "explore" and not vertical_movement)
+				if rocker:
+					_add_button("d_left", "move", home + Vector2(-54, 0) * s, Vector2(102, 80) * s, "", JOY_BUTTON_DPAD_LEFT, "move_left", "left", "move")
+					_add_button("d_right", "move", home + Vector2(54, 0) * s, Vector2(102, 80) * s, "", JOY_BUTTON_DPAD_RIGHT, "move_right", "right", "move")
+				else:
+					var dirs := ["up", "down", "left", "right"]
+					var offsets := [Vector2(0,-62), Vector2(0,62), Vector2(-62,0), Vector2(62,0)]
+					var joys := [JOY_BUTTON_DPAD_UP, JOY_BUTTON_DPAD_DOWN, JOY_BUTTON_DPAD_LEFT, JOY_BUTTON_DPAD_RIGHT]
+					for i in range(4):
+						_add_button("d_" + dirs[i], "move", home + offsets[i] * s, Vector2(74,74) * s, "", joys[i], "move_" + dirs[i], dirs[i], "move")
+			if mode == "explore":
+				var center := _group_center("action", Vector2(0.88, 0.81), Vector2(130, 48) * s)
+				_add_button("primary", "action", center, Vector2(250, 88) * s, _primary_text if not _primary_text.is_empty() else _t("Interact", "Действие"), -1, "interact")
+			else:
+				var center := _group_center("action", Vector2(0.88, 0.76), Vector2(148, 148) * s)
+				var letters := ["A", "B", "X", "Y"]
+				var offsets := [Vector2(0,84), Vector2(84,0), Vector2(-84,0), Vector2(0,-84)]
+				var joys := [JOY_BUTTON_A, JOY_BUTTON_B, JOY_BUTTON_X, JOY_BUTTON_Y]
+				for i in range(4):
+					var typing: bool = i == 0 and _phone_stage == "typing"
+					_add_button("btn_" + letters[i].to_lower(), "action", center + offsets[i] * s, Vector2(76,76) * s, letters[i], -1 if typing else joys[i], "k_interact" if i == 0 else "", "", "typing" if typing else "game")
+				var extra := _group_center("extras", Vector2(0.86, 0.43), Vector2(140, 36) * s)
+				_add_button("btn_lb", "extras", extra + Vector2(-98,0) * s, Vector2(84,62) * s, "LB", JOY_BUTTON_LEFT_SHOULDER)
+				_add_button("btn_skip", "extras", extra, Vector2(96,62) * s, "SKIP", -2, "skip_text")
+				_add_button("btn_rb", "extras", extra + Vector2(98,0) * s, Vector2(84,62) * s, "RB", JOY_BUTTON_RIGHT_SHOULDER)
+		elif mode == "phone":
+			if _phone_stage != "" or _editing:
+				var center := _group_center("action", Vector2(0.88, 0.82), Vector2(130, 48) * s)
+				var typing := _phone_stage == "typing" or _editing
+				var label := _t("Hold to type", "Печатать") if typing else _t("Send", "Отправить")
+				if _phone_stage == "erase":
+					label = _t("Erase", "Стереть")
+				_add_button("primary", "action", center, Vector2(250,88) * s, label, -1, "k_interact" if typing else "ui_accept", "", "typing" if typing else "game")
+				if typing and is_instance_valid(_typing_target) and not _editing:
+					var rect: Rect2 = _typing_target.get_global_rect()
+					_add_button("phone_direct", "", rect.get_center(), rect.size, "", -1, "k_interact", "", "typing")
+					buttons.phone_direct.draw = false
+		elif mode == "story" or (mode == "dialogue" and show_next):
+			var center := _group_center("action", Vector2(0.90, 0.85), Vector2(85, 44) * s)
+			_add_button("primary", "action", center, Vector2(160,76) * s, _t("Next", "Далее"), -1, "ui_accept")
+		if mode in ["phone", "rhythm", "menu"]:
+			var center := _group_center("extras", Vector2(0.92, 0.60), Vector2(66, 34) * s)
+			_add_button("back", "extras", center, Vector2(122,62) * s, _t("Back", "Назад"), JOY_BUTTON_B)
 		queue_redraw()
 
-	func _is_rhythm_active() -> bool:
-		return rhythm_mode or auto_rhythm
-
-	func _make_circle(id: String, center: Vector2, radius: float, label: String, col: Color, joy_btn: int, extra_action: String, arrow: String) -> Dictionary:
-		return {
-			"id": id, "shape": "circle", "center": center, "radius": radius,
-			"label": label, "color": col, "joy_btn": joy_btn, "extra_action": extra_action, "arrow": arrow
-		}
-
-	func _make_pill(id: String, center: Vector2, rect_size: Vector2, label: String, col: Color, joy_btn: int, extra_action: String, arrow: String) -> Dictionary:
-		return {
-			"id": id, "shape": "pill", "center": center, "size": rect_size,
-			"label": label, "color": col, "joy_btn": joy_btn, "extra_action": extra_action, "arrow": arrow
-		}
-
 	func _hit_button(pos: Vector2) -> String:
-		var best_id := ""
-		var best_dist := 999999.0
-		for id in buttons.keys():
+		var best := ""
+		var distance := INF
+		for id in buttons:
 			var b: Dictionary = buttons[id]
-			if b["shape"] == "circle":
-				var r: float = b["radius"] + 12.0
-				var d := pos.distance_to(b["center"])
-				if d <= r and d < best_dist:
-					best_dist = d
-					best_id = id
-			else:
-				var sz: Vector2 = b["size"] + Vector2(12.0, 12.0)
-				var rect := Rect2(b["center"] - sz * 0.5, sz)
-				if rect.has_point(pos):
-					var d := pos.distance_to(b["center"])
-					if d < best_dist:
-						best_dist = d
-						best_id = id
-		return best_id
+			var bounds := Rect2(b.center - b.size * 0.5, b.size)
+			# Direct taps on the phone must stay exactly inside its field.
+			if id != "phone_direct":
+				bounds = bounds.grow(6.0 * unit)
+			if bounds.has_point(pos):
+				var d := pos.distance_squared_to(b.center)
+				if d < distance:
+					best = id
+					distance = d
+		return best
 
 	func _is_point_on_overlay(pos: Vector2) -> bool:
-		if _hit_button(pos) != "":
-			return true
-		if not ui_visible or _is_rhythm_active():
+		if controller_connected or (is_instance_valid(_panel) and _panel.visible):
 			return false
-		if not dpad_mode:
-			var home := _get_lstick_home()
-			if pos.distance_to(home) <= 138.0 or (pos.x <= 300.0 and pos.y >= vp_size.y - 300.0):
-				return true
-		else:
-			if pos.distance_to(_get_lstick_home()) <= 122.0:
-				return true
-		if pos.distance_to(_get_rstick_home()) <= 60.0:
+		if _editing or _hit_button(pos) != "":
 			return true
-		return false
+		if _stick_enabled() and pos.distance_to(_get_lstick_home()) <= 104.0 * unit * control_scale:
+			return true
+		return _cursor_enabled() and pos.distance_to(_get_rstick_home()) <= 60.0 * unit * control_scale
 
 	func _notification(what: int):
 		if what == NOTIFICATION_APPLICATION_FOCUS_OUT or what == NOTIFICATION_WM_WINDOW_FOCUS_OUT:
 			_release_all_inputs()
+			_consumed_fingers.clear()
 			_swallow_mouse_release = false
+			if _prefs_timer >= 0.0:
+				_save_prefs()
+		elif what == NOTIFICATION_APPLICATION_FOCUS_IN:
+			call_deferred("_refresh_controller")
 
 	func _exit_tree():
 		_release_all_inputs()
+		if _prefs_timer >= 0.0:
+			_save_prefs()
+
+	func go_back():
+		if _editing:
+			_end_edit(false)
+		elif _modal_active:
+			_close_settings()
+		else:
+			pulse_joy_button(JOY_BUTTON_START)
 
 	func _input(event: InputEvent):
 		if event.device == Utils.TOUCH_INPUT_DEVICE:
 			return
-		if event is InputEventScreenTouch:
-			var st := event as InputEventScreenTouch
-			if st.pressed:
-				if _handle_touch_down(st.index, st.position):
-					get_viewport().set_input_as_handled()
-			else:
-				if _handle_touch_up(st.index):
-					get_viewport().set_input_as_handled()
-		elif event is InputEventScreenDrag:
-			var sd := event as InputEventScreenDrag
-			if _handle_touch_drag(sd.index, sd.position):
-				get_viewport().set_input_as_handled()
-		elif event is InputEventMouseButton:
-			# Block ALL emulated mouse clicks over virtual buttons/sticks BEFORE and AFTER touch!
-			var mb := event as InputEventMouseButton
-			if mb.pressed:
-				if _is_point_on_overlay(mb.position) or finger_btn.size() > 0 or lstick_finger != -1 or rstick_finger != -1:
-					_swallow_mouse_release = true
-					get_viewport().set_input_as_handled()
-			else:
-				if _swallow_mouse_release or _is_point_on_overlay(mb.position) or finger_btn.size() > 0 or lstick_finger != -1 or rstick_finger != -1:
+		if controller_connected:
+			# Finish only previously owned fingers. All new touches pass through.
+			if event is InputEventScreenTouch and not event.pressed:
+				if _handle_touch_up(event.index):
 					_swallow_mouse_release = false
 					get_viewport().set_input_as_handled()
+			elif event is InputEventScreenDrag and _consumed_fingers.has(event.index):
+				get_viewport().set_input_as_handled()
+			elif event is InputEventMouseButton and _swallow_mouse_release:
+				_swallow_mouse_release = event.pressed
+				get_viewport().set_input_as_handled()
+			return
+		if is_instance_valid(_panel) and _panel.visible:
+			if event is InputEventScreenTouch and not event.pressed:
+				_consumed_fingers.erase(event.index)
+				_swallow_mouse_release = false
+			if event is InputEventMouseButton and _swallow_mouse_release:
+				_swallow_mouse_release = event.pressed
+				get_viewport().set_input_as_handled()
+				return
+			if event.is_action_pressed("ui_cancel"):
+				_close_settings()
+				get_viewport().set_input_as_handled()
+			return
+		if event is InputEventScreenTouch:
+			if event.pressed:
+				if _handle_touch_down(event.index, event.position):
+					_consumed_fingers[event.index] = true
+					_swallow_mouse_release = true
+					get_viewport().set_input_as_handled()
+			elif _handle_touch_up(event.index):
+				get_viewport().set_input_as_handled()
+		elif event is InputEventScreenDrag:
+			if _handle_touch_drag(event.index, event.position):
+				get_viewport().set_input_as_handled()
+		elif event is InputEventMouseButton:
+			if _swallow_mouse_release or _is_point_on_overlay(event.position) or not _consumed_fingers.is_empty():
+				_swallow_mouse_release = event.pressed
+				get_viewport().set_input_as_handled()
 		elif event is InputEventMouseMotion:
-			var mm := event as InputEventMouseMotion
-			if _swallow_mouse_release or _is_point_on_overlay(mm.position) or finger_btn.size() > 0 or lstick_finger != -1 or rstick_finger != -1:
+			if _swallow_mouse_release or _is_point_on_overlay(event.position) or not _consumed_fingers.is_empty():
 				get_viewport().set_input_as_handled()
 
-	func _handle_touch_down(idx: int, pos: Vector2) -> bool:
-		var hit := _hit_button(pos)
-		if hit != "":
-			if hit == "toggle_vis":
-				ui_visible = not ui_visible
-				_release_all_inputs()
-				_save_prefs()
+	func _utility(id: String):
+		match id:
+			"settings": _open_settings()
+			"edit_done": _end_edit(true)
+			"edit_cancel": _end_edit(false)
+			"edit_reset":
+				for key in positions.keys():
+					if key.begins_with(_editor_context + "/"):
+						positions.erase(key)
 				_rebuild_layout()
-				return true
-			elif hit == "opacity":
-				opacity_idx = (opacity_idx + 1) % OPACITY_LEVELS.size()
-				base_alpha = OPACITY_LEVELS[opacity_idx]
-				_save_prefs()
-				queue_redraw()
-				return true
-			elif hit == "mode":
-				dpad_mode = not dpad_mode
-				_release_all_inputs()
-				_save_prefs()
-				_rebuild_layout()
-				return true
-			elif hit == "rhythm":
-				_release_all_inputs()
-				rhythm_mode = not rhythm_mode
-				_rebuild_layout()
-				return true
 
+	func _handle_touch_down(idx: int, pos: Vector2) -> bool:
+		if _consumed_fingers.has(idx):
+			return true
+		var hit := _hit_button(pos)
+		if hit != "" and buttons[hit].kind == "utility":
+			_utility(hit)
+			return true
+		if _editing:
+			_begin_drag(idx, pos, hit)
+			return true
+		if hit != "":
 			finger_btn[idx] = hit
+			finger_kind[idx] = buttons[hit].kind
 			_press_button(hit)
 			queue_redraw()
 			return true
-
-		if not ui_visible or _is_rhythm_active():
-			return false
-
-		# Left analog stick grab zone
-		if not dpad_mode and lstick_finger == -1:
-			var home := _get_lstick_home()
-			if pos.distance_to(home) <= 138.0 or (pos.x <= 300.0 and pos.y >= vp_size.y - 300.0):
-				lstick_finger = idx
-				lstick_origin = home
-				lstick_current = pos
-				_update_lstick(pos)
-				queue_redraw()
-				return true
-
-		# Right mini-stick grab zone
-		if rstick_finger == -1:
-			var rhome := _get_rstick_home()
-			if pos.distance_to(rhome) <= 60.0:
-				rstick_finger = idx
-				rstick_origin = rhome
-				rstick_current = pos
-				_update_rstick(pos)
-				queue_redraw()
-				return true
-
+		if _stick_enabled() and lstick_finger == -1 and pos.distance_to(_get_lstick_home()) <= 104.0 * unit * control_scale:
+			lstick_finger = idx
+			lstick_origin = _get_lstick_home()
+			_update_lstick(pos)
+			queue_redraw()
+			return true
+		if _cursor_enabled() and rstick_finger == -1 and pos.distance_to(_get_rstick_home()) <= 60.0 * unit * control_scale:
+			rstick_finger = idx
+			rstick_origin = _get_rstick_home()
+			_update_rstick(pos)
+			queue_redraw()
+			return true
 		return false
 
 	func _handle_touch_drag(idx: int, pos: Vector2) -> bool:
+		if _editing:
+			if idx == _edit_finger:
+				_drag_group(pos)
+			return true
 		if idx == lstick_finger:
-			lstick_current = pos
 			_update_lstick(pos)
 			queue_redraw()
 			return true
 		if idx == rstick_finger:
-			rstick_current = pos
 			_update_rstick(pos)
 			queue_redraw()
 			return true
 		if finger_btn.has(idx):
-			var old_btn: String = finger_btn[idx]
-			var new_btn := _hit_button(pos)
-			if new_btn != old_btn and not (new_btn in ["toggle_vis", "opacity", "mode", "rhythm", "pause"]):
-				if old_btn != "":
-					_release_button(old_btn)
-				finger_btn[idx] = new_btn
-				if new_btn != "":
-					_press_button(new_btn)
-				queue_redraw()
+			var old: String = finger_btn[idx]
+			# Slide only across movement/rhythm pads, never into Pause or Send.
+			if finger_kind.get(idx, "") in ["move", "rhythm"]:
+				var hit := _hit_button(pos)
+				if hit != "" and not buttons[hit].kind in ["move", "rhythm"]:
+					hit = ""
+				if hit != old:
+					_release_button(old)
+					finger_btn[idx] = hit
+					if hit != "":
+						_press_button(hit)
+					queue_redraw()
 			return true
-		return false
+		return _consumed_fingers.has(idx)
 
 	func _handle_touch_up(idx: int) -> bool:
+		var consumed := _consumed_fingers.has(idx)
+		_consumed_fingers.erase(idx)
+		if idx == _edit_finger:
+			_edit_finger = -1
+			_edit_group = ""
+			return true
 		if idx == lstick_finger:
 			lstick_finger = -1
 			lstick_vec = Vector2.ZERO
@@ -385,15 +743,16 @@ class TouchOverlayControl extends Control:
 			queue_redraw()
 			return true
 		if finger_btn.has(idx):
-			var bid: String = finger_btn[idx]
+			var id: String = finger_btn[idx]
 			finger_btn.erase(idx)
-			_release_button(bid)
+			finger_kind.erase(idx)
+			_release_button(id)
 			queue_redraw()
 			return true
-		return false
+		return consumed
 
 	func _update_lstick(pos: Vector2):
-		var max_r := 80.0
+		var max_r := 72.0 * unit * control_scale
 		var delta := pos - lstick_origin
 		if delta.length() > max_r:
 			delta = delta.normalized() * max_r
@@ -425,7 +784,7 @@ class TouchOverlayControl extends Control:
 			_stop_nav_repeat()
 
 	func _update_rstick(pos: Vector2):
-		var max_r := 42.0
+		var max_r := 42.0 * unit * control_scale
 		var delta := pos - rstick_origin
 		if delta.length() > max_r:
 			delta = delta.normalized() * max_r
@@ -446,14 +805,18 @@ class TouchOverlayControl extends Control:
 		var jb: int = b["joy_btn"]
 		var arr: String = b["arrow"]
 
-		if arr != "" and not _is_rhythm_active():
+		if b["kind"] == "move":
 			_ensure_menu_focus()
 			_start_nav_repeat(arr)
 			_set_dpad_move_strength(arr, true)
 		elif jb == JOY_BUTTON_A:
 			_ensure_menu_focus()
 
-		if jb >= 0:
+		if b["kind"] == "typing":
+			_emit_typing_key(true)
+		if b["kind"] == "rhythm":
+			_emit_rhythm_key(arr, true)
+		elif jb >= 0:
 			_emit_joy_btn(jb, true)
 		elif jb == -2:
 			_emit_axis(JOY_AXIS_TRIGGER_LEFT, 1.0)
@@ -464,6 +827,8 @@ class TouchOverlayControl extends Control:
 
 	func _release_button(id: String):
 		if id == "":
+			return
+		if not btn_pressed_count.has(id):
 			return
 		var cnt: int = btn_pressed_count.get(id, 0) - 1
 		if cnt > 0:
@@ -476,12 +841,16 @@ class TouchOverlayControl extends Control:
 		var jb: int = b["joy_btn"]
 		var arr: String = b["arrow"]
 
-		if arr != "" and not _is_rhythm_active():
+		if b["kind"] == "move":
 			if _held_nav_dir == arr:
 				_stop_nav_repeat()
 			_set_dpad_move_strength(arr, false)
 
-		if jb >= 0:
+		if b["kind"] == "typing":
+			_emit_typing_key(false)
+		if b["kind"] == "rhythm":
+			_emit_rhythm_key(arr, false)
+		elif jb >= 0:
 			_emit_joy_btn(jb, false)
 		elif jb == -2:
 			_emit_axis(JOY_AXIS_TRIGGER_LEFT, 0.0)
@@ -510,6 +879,7 @@ class TouchOverlayControl extends Control:
 		# Also send InputEventAction for move_* so scenes checking event.is_action_pressed("move_up") receive it
 		if InputMap.has_action(move_act):
 			var ev := InputEventAction.new()
+			ev.device = Utils.TOUCH_INPUT_DEVICE
 			ev.action = move_act
 			ev.pressed = pressed
 			ev.strength = 1.0 if pressed else 0.0
@@ -619,20 +989,13 @@ class TouchOverlayControl extends Control:
 	func _release_all_inputs():
 		_stop_nav_repeat()
 		_lstick_nav_dir = ""
+		for id in btn_pressed_count.keys():
+			btn_pressed_count[id] = 1
+			_release_button(id)
 		for dir in _owned_move_dirs.keys():
 			_set_dpad_move_strength(dir, false)
-		for bid in btn_pressed_count.keys():
-			if buttons.has(bid):
-				var b: Dictionary = buttons[bid]
-				if b["joy_btn"] >= 0:
-					_emit_joy_btn(b["joy_btn"], false)
-				elif b["joy_btn"] == -2:
-					_emit_axis(JOY_AXIS_TRIGGER_LEFT, 0.0)
-				var act: String = b["extra_action"]
-				if act != "" and not (act in ["move_up", "move_down", "move_left", "move_right"]):
-					_emit_action(act, false)
-		btn_pressed_count.clear()
 		finger_btn.clear()
+		finger_kind.clear()
 		if lstick_finger != -1:
 			lstick_finger = -1
 			lstick_vec = Vector2.ZERO
@@ -666,101 +1029,358 @@ class TouchOverlayControl extends Control:
 	func _emit_action(action_name: String, is_pressed: bool):
 		if not InputMap.has_action(action_name):
 			return
+		var count: int = _action_owners.get(action_name, 0)
 		if is_pressed:
+			_action_owners[action_name] = count + 1
+			if count > 0:
+				return
 			Input.action_press(action_name)
 		else:
+			if count <= 0:
+				return
+			if count > 1:
+				_action_owners[action_name] = count - 1
+				return
+			_action_owners.erase(action_name)
 			Input.action_release(action_name)
 		var ev := InputEventAction.new()
+		ev.device = Utils.TOUCH_INPUT_DEVICE
 		ev.action = action_name
 		ev.pressed = is_pressed
 		ev.strength = 1.0 if is_pressed else 0.0
 		Input.parse_input_event(ev)
 
-	func _draw_arrow(center: Vector2, dir: String, s: float, col: Color):
-		var pts := PackedVector2Array()
-		if dir == "up":
-			pts.append(center + Vector2(0.0, -s))
-			pts.append(center + Vector2(s * 0.88, s * 0.72))
-			pts.append(center + Vector2(-s * 0.88, s * 0.72))
-		elif dir == "down":
-			pts.append(center + Vector2(0.0, s))
-			pts.append(center + Vector2(s * 0.88, -s * 0.72))
-			pts.append(center + Vector2(-s * 0.88, -s * 0.72))
-		elif dir == "left":
-			pts.append(center + Vector2(-s, 0.0))
-			pts.append(center + Vector2(s * 0.72, -s * 0.88))
-			pts.append(center + Vector2(s * 0.72, s * 0.88))
-		elif dir == "right":
-			pts.append(center + Vector2(s, 0.0))
-			pts.append(center + Vector2(-s * 0.72, -s * 0.88))
-			pts.append(center + Vector2(-s * 0.72, s * 0.88))
-		if pts.size() == 3:
-			draw_colored_polygon(pts, col)
+	func _emit_typing_key(pressed: bool):
+		# PreTypeState requires a key event. An unmapped key starts its typing
+		# animation without also pressing ui_accept and accidentally sending it.
+		var event := InputEventKey.new()
+		event.device = Utils.TOUCH_INPUT_DEVICE
+		event.pressed = pressed
+		Input.parse_input_event(event)
+
+	func _emit_rhythm_key(direction: String, pressed: bool):
+		var action := "rhythm_" + direction
+		if not InputMap.has_action(action):
+			return
+		for binding in InputMap.action_get_events(action):
+			if binding is InputEventKey:
+				var event: InputEventKey = binding.duplicate()
+				event.device = Utils.TOUCH_INPUT_DEVICE
+				event.pressed = pressed
+				event.echo = false
+				Input.parse_input_event(event)
+				return
+
+	func _open_settings():
+		if controller_connected:
+			return
+		_release_all_inputs()
+		if not _modal_active:
+			_settings_was_paused = Game.paused
+			_settings_focus = get_viewport().gui_get_focus_owner()
+			_modal_active = true
+			FocusManager.push_focus("android_touch_settings")
+			Game.paused = true
+		_build_settings_panel()
+
+	func _close_settings():
+		if not _modal_active:
+			return
+		if _editing:
+			positions = _edit_before.duplicate(true)
+		_editing = false
+		_edit_finger = -1
+		_edit_group = ""
+		_release_all_inputs()
+		if is_instance_valid(_panel):
+			_panel.queue_free()
+		_panel = null
+		_settings_scroll = null
+		_save_prefs()
+		FocusManager.pop_focus("android_touch_settings")
+		Game.paused = _settings_was_paused
+		_modal_active = false
+		if is_instance_valid(_settings_focus) and _settings_focus.is_visible_in_tree():
+			_settings_focus.grab_focus()
+		_refresh_context()
+
+	func _panel_label(text: String, font_size: int = 20) -> Label:
+		var label := Label.new()
+		label.text = text
+		label.add_theme_font_size_override("font_size", int(font_size * unit))
+		label.add_theme_color_override("font_color", INK)
+		return label
+
+	func _button_style(fill: Color, outline: Color, radius: int = 12) -> StyleBoxFlat:
+		var style := StyleBoxFlat.new()
+		style.bg_color = fill
+		style.border_color = outline
+		style.set_border_width_all(maxi(1, int(unit)))
+		style.set_corner_radius_all(int(radius * unit))
+		style.content_margin_left = 18 * unit
+		style.content_margin_right = 18 * unit
+		style.content_margin_top = 10 * unit
+		style.content_margin_bottom = 10 * unit
+		return style
+
+	func _style_control(control: Control):
+		control.add_theme_font_size_override("font_size", int(21 * unit))
+		control.add_theme_color_override("font_color", INK)
+		control.add_theme_stylebox_override("normal", _button_style(Color(0.13,0.14,0.17), Color(0.30,0.31,0.34)))
+		control.add_theme_stylebox_override("hover", _button_style(Color(0.19,0.20,0.24), ACCENT))
+		control.add_theme_stylebox_override("pressed", _button_style(Color(0.24,0.23,0.22), ACCENT))
+		control.add_theme_stylebox_override("focus", _button_style(Color(0,0,0,0), ACCENT))
+		control.custom_minimum_size.y = 56 * unit
+
+	func _settings_button(box: VBoxContainer, title: String, callback: Callable) -> Button:
+		var button := Button.new()
+		button.text = title
+		_style_control(button)
+		button.pressed.connect(callback)
+		box.add_child(button)
+		return button
+
+	func _slider(box: VBoxContainer, title: String, low: float, high: float, step: float, current: float, callback: Callable):
+		var row := HBoxContainer.new()
+		var title_label := _panel_label(title)
+		title_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		row.add_child(title_label)
+		var value_label := _panel_label("%d%%" % roundi(current * 100))
+		row.add_child(value_label)
+		box.add_child(row)
+		var slider := HSlider.new()
+		slider.min_value = low
+		slider.max_value = high
+		slider.step = step
+		slider.value = current
+		slider.custom_minimum_size.y = 56 * unit
+		slider.value_changed.connect(func(value):
+			value_label.text = "%d%%" % roundi(value * 100)
+			callback.call(value)
+		)
+		box.add_child(slider)
+
+	func _option(box: VBoxContainer, title: String, items: Array, current: int, callback: Callable):
+		box.add_child(_panel_label(title))
+		var option := OptionButton.new()
+		for item in items:
+			option.add_item(item)
+		option.selected = current
+		_style_control(option)
+		option.item_selected.connect(callback)
+		box.add_child(option)
+
+	func _check(box: VBoxContainer, title: String, current: bool, callback: Callable):
+		var check := CheckButton.new()
+		check.text = title
+		check.button_pressed = current
+		_style_control(check)
+		check.toggled.connect(callback)
+		box.add_child(check)
+
+	func _build_settings_panel():
+		if is_instance_valid(_panel):
+			_panel.queue_free()
+		_panel = Control.new()
+		_panel.name = "TouchSettings"
+		_panel.mouse_filter = Control.MOUSE_FILTER_STOP
+		_panel.size = vp_size
+		add_child(_panel)
+		var shade := ColorRect.new()
+		shade.color = Color(0.02,0.03,0.05,0.82)
+		shade.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+		_panel.add_child(shade)
+		var center := CenterContainer.new()
+		_panel.add_child(center)
+		center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+		center.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		var card := PanelContainer.new()
+		card.add_theme_stylebox_override("panel", _button_style(Color(0.075,0.085,0.105), Color(0.26,0.27,0.30), 18))
+		center.add_child(card)
+		_settings_scroll = ScrollContainer.new()
+		_settings_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+		card.add_child(_settings_scroll)
+		var box := VBoxContainer.new()
+		box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		box.add_theme_constant_override("separation", int(12 * unit))
+		_settings_scroll.add_child(box)
+		var title := _panel_label(_t("Touch controls", "Сенсорное управление"), 28)
+		box.add_child(title)
+		var hint := _panel_label(_t("Controls hide automatically when a gamepad is connected.", "При подключении геймпада кнопки скрываются."), 17)
+		hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		box.add_child(hint)
+		_slider(box, _t("Opacity", "Непрозрачность"), 0.15, 0.90, 0.01, base_alpha, func(value): base_alpha = value; _prefs_changed())
+		_slider(box, _t("Button size", "Размер кнопок"), 0.75, 1.40, 0.05, control_scale, func(value): control_scale = value; _prefs_changed())
+		_option(box, _t("Layout", "Режим управления"), [_t("Adaptive", "Адаптивный"), _t("Full controller", "Полный контроллер"), _t("Four rhythm pads", "Четыре ритм-кнопки")], layout_profile, func(value): layout_profile = value; _prefs_changed())
+		_option(box, _t("Movement", "Движение"), [_t("Automatic", "Автоматически"), _t("Analog stick", "Аналоговый стик"), _t("Four directions", "Четыре направления"), _t("Left / right", "Влево / вправо")], movement_style, func(value): movement_style = value; _prefs_changed())
+		_check(box, _t("Left-handed layout", "Управление для левши"), left_handed, func(value): left_handed = value; _prefs_changed())
+		_check(box, _t("Show touch controls", "Показывать сенсорные кнопки"), ui_visible, func(value): ui_visible = value; _prefs_changed())
+		_check(box, _t("Show Next button in dialogues", "Кнопка «Далее» в диалогах"), show_next, func(value): show_next = value; _prefs_changed())
+		_settings_button(box, _t("Move controls...", "Изменить расположение…"), _start_edit)
+		_settings_button(box, _t("Reset all touch settings", "Сбросить настройки управления"), _reset_settings)
+		var done := _settings_button(box, _t("Done", "Готово"), _close_settings)
+		_update_metrics()
+		done.grab_focus()
+
+	func _reset_settings():
+		base_alpha = 0.48
+		control_scale = 1.0
+		movement_style = 0
+		layout_profile = 0
+		left_handed = false
+		show_next = false
+		ui_visible = true
+		positions.clear()
+		_save_prefs()
+		_build_settings_panel()
+		_rebuild_layout()
+
+	func _start_edit():
+		_edit_before = positions.duplicate(true)
+		_editing = true
+		_editor_context = context
+		if layout_profile == 1:
+			_editor_context = "full"
+		elif layout_profile == 2:
+			_editor_context = "rhythm"
+		elif context in ["menu", "story", "dialogue"]:
+			_editor_context = "explore"
+		if is_instance_valid(_panel):
+			_panel.hide()
+		_rebuild_layout()
+
+	func _end_edit(save: bool):
+		if not save:
+			positions = _edit_before.duplicate(true)
+		_editing = false
+		_edit_finger = -1
+		_edit_group = ""
+		if save:
+			_save_prefs()
+		if is_instance_valid(_panel):
+			_panel.show()
+		_rebuild_layout()
+
+	func _group_bounds(group: String) -> Rect2:
+		var result := Rect2()
+		var found := false
+		for button in buttons.values():
+			if button.group != group or not button.draw:
+				continue
+			var rect := Rect2(button.center - button.size * 0.5, button.size)
+			result = result.merge(rect) if found else rect
+			found = true
+		if group == "move" and _stick_enabled():
+			var r := Vector2.ONE * 100.0 * unit * control_scale
+			return Rect2(_get_lstick_home() - r, r * 2.0)
+		if group == "cursor" and _cursor_enabled():
+			var r := Vector2.ONE * 56.0 * unit * control_scale
+			return Rect2(_get_rstick_home() - r, r * 2.0)
+		return result
+
+	func _begin_drag(idx: int, pos: Vector2, hit: String):
+		if _edit_finger != -1:
+			return
+		var group: String = buttons[hit].group if hit != "" else ""
+		if group == "":
+			for candidate in GROUP_NAMES:
+				var bounds := _group_bounds(candidate)
+				if bounds.has_area() and bounds.grow(10 * unit).has_point(pos):
+					group = candidate
+					break
+		if group == "":
+			return
+		_edit_finger = idx
+		_edit_group = group
+		_edit_offset = pos - _group_bounds(group).get_center()
+
+	func _drag_group(pos: Vector2):
+		if _edit_group == "":
+			return
+		var bounds := _group_bounds(_edit_group)
+		var half := bounds.size * 0.5
+		var low := safe_rect.position + half
+		var high := safe_rect.end - half
+		var center := _clamp_center(pos - _edit_offset, low, high)
+		var normalized := (center - safe_rect.position) / safe_rect.size
+		if left_handed:
+			normalized.x = 1.0 - normalized.x
+		positions[_editor_context + "/" + _edit_group] = normalized
+		_rebuild_layout()
+
+	func _draw_chevron(center: Vector2, direction: String, size_px: float, color: Color):
+		var points := PackedVector2Array([Vector2(-0.4,-0.7), Vector2(0.4,0), Vector2(-0.4,0.7)])
+		var angle := 0.0
+		match direction:
+			"left": angle = PI
+			"up": angle = -PI * 0.5
+			"down": angle = PI * 0.5
+		for i in range(points.size()):
+			points[i] = center + points[i].rotated(angle) * size_px
+		draw_polyline(points, color, maxf(2.0 * unit, size_px * 0.15), true)
+
+	func _draw_symbol(center: Vector2, symbol: String, radius: float, color: Color):
+		if symbol in ["up", "down", "left", "right"]:
+			_draw_chevron(center, symbol, radius, color)
+		elif symbol == "pause":
+			for x in [-0.28, 0.28]:
+				draw_line(center + Vector2(x,-0.65) * radius, center + Vector2(x,0.65) * radius, color, 3 * unit, true)
+		elif symbol == "settings":
+			for i in range(3):
+				var y := (i - 1) * radius * 0.62
+				draw_line(center + Vector2(-radius,y), center + Vector2(radius,y), color, 1.5 * unit, true)
+				var x := radius * (0.4 if i == 1 else -0.4)
+				draw_circle(center + Vector2(x,y), 3 * unit, color)
+
+	func _draw_stick(home: Vector2, current: Vector2, active: bool, radius: float):
+		var alpha := minf(1.0, base_alpha + (0.18 if active else 0.0))
+		draw_circle(home, radius, Color(0.06,0.07,0.09,alpha * 0.65))
+		draw_arc(home, radius, 0, TAU, 48, Color(INK, alpha * 0.7), 1.4 * unit, true)
+		draw_circle(current if active else home, radius * 0.37, Color(INK, alpha * 0.78))
 
 	func _draw():
+		if controller_connected:
+			return
+		var u := unit
+		var s := u * control_scale
+		if _stick_enabled():
+			_draw_stick(_get_lstick_home(), lstick_current, lstick_finger != -1, 84 * s)
+		if _cursor_enabled():
+			_draw_stick(_get_rstick_home(), rstick_current, rstick_finger != -1, 44 * s)
 		var font := ThemeDB.fallback_font
-		var a := base_alpha if ui_visible else 0.22
-
-		# Left Analog Stick
-		if ui_visible and not dpad_mode and not _is_rhythm_active():
-			var home := _get_lstick_home()
-			var active := lstick_finger != -1
-			var ring_a := minf(a * (1.55 if active else 1.0), 0.90)
-			draw_circle(home, 86.0, Color(0.05, 0.06, 0.09, ring_a * 0.65))
-			draw_arc(home, 86.0, 0.0, TAU, 48, Color(0.80, 0.86, 0.98, ring_a * 0.85), 2.5, true)
-			var chev_col := Color(0.85, 0.90, 1.0, ring_a * 0.45)
-			_draw_arrow(home + Vector2(0, -68), "up", 6.5, chev_col)
-			_draw_arrow(home + Vector2(0, 68), "down", 6.5, chev_col)
-			_draw_arrow(home + Vector2(-68, 0), "left", 6.5, chev_col)
-			_draw_arrow(home + Vector2(68, 0), "right", 6.5, chev_col)
-			var nub := lstick_current if active else home
-			draw_circle(nub, 35.0, Color(0.88, 0.93, 1.0, minf(ring_a * 1.15, 0.92)))
-			draw_arc(nub, 35.0, 0.0, TAU, 32, Color(0.20, 0.25, 0.35, ring_a), 2.0, true)
-
-		# Right Mini-Stick
-		if ui_visible and not _is_rhythm_active():
-			var rhome := _get_rstick_home()
-			var ract := rstick_finger != -1
-			var ra := minf(a * (1.55 if ract else 0.80), 0.88)
-			draw_circle(rhome, 42.0, Color(0.05, 0.06, 0.09, ra * 0.60))
-			draw_arc(rhome, 42.0, 0.0, TAU, 36, Color(0.75, 0.80, 0.92, ra * 0.75), 2.0, true)
-			var rnub := rstick_current if ract else rhome
-			draw_circle(rnub, 19.0, Color(0.80, 0.86, 0.98, ra))
-			if font != null and not ract:
-				draw_string(font, rhome + Vector2(-18.0, 5.0), "R", HORIZONTAL_ALIGNMENT_CENTER, 36.0, 14, Color(0.10, 0.12, 0.18, ra))
-
-		# Buttons
-		for id in buttons.keys():
-			var b: Dictionary = buttons[id]
+		for id in buttons:
+			var button: Dictionary = buttons[id]
+			if not button.draw:
+				continue
 			var pressed: bool = btn_pressed_count.get(id, 0) > 0
-			var ba := a
-			if id == "toggle_vis" and not ui_visible:
-				ba = 0.24
-			elif pressed:
-				ba = minf(a * 1.85, 0.95)
-			var col: Color = b["color"]
-			var bg := Color(0.06, 0.07, 0.11, ba * 0.78) if not pressed else Color(col.r * 0.35, col.g * 0.35, col.b * 0.35, ba * 0.90)
-			var border := Color(col.r, col.g, col.b, minf(ba * 1.25, 0.98))
-			var fg := Color(1.0, 1.0, 1.0, minf(ba * 1.45, 1.0))
-			var center: Vector2 = b["center"]
-			var arr: String = b["arrow"]
-
-			if b["shape"] == "circle":
-				var r: float = b["radius"] * (0.94 if pressed else 1.0)
-				draw_circle(center, r, bg)
-				draw_arc(center, r, 0.0, TAU, 36, border, 2.6 if not pressed else 3.4, true)
-				if arr != "":
-					_draw_arrow(center, arr, 12.5, fg)
-				elif font != null and b["label"] != "":
-					var fsize := 24 if r >= 38.0 else 19
-					draw_string(font, center + Vector2(-r, fsize * 0.36), b["label"], HORIZONTAL_ALIGNMENT_CENTER, r * 2.0, fsize, fg)
-			else:
-				var sz: Vector2 = b["size"] * (0.95 if pressed else 1.0)
-				var rect := Rect2(center - sz * 0.5, sz)
-				draw_rect(rect, bg, true)
-				draw_rect(rect, border, false, 2.2 if not pressed else 3.2)
-				if arr != "":
-					_draw_arrow(center, arr, 20.0 if sz.y >= 90.0 else 10.0, fg)
-				elif font != null and b["label"] != "":
-					var fsize := 14 if sz.y <= 38.0 else 18
-					draw_string(font, Vector2(rect.position.x, center.y + fsize * 0.36), b["label"], HORIZONTAL_ALIGNMENT_CENTER, sz.x, fsize, fg)
+			var utility: bool = button.kind == "utility"
+			var alpha := maxf(base_alpha, 0.45) if utility else base_alpha
+			if pressed:
+				alpha = minf(alpha + 0.24, 1.0)
+			var color := ACCENT if id == "primary" else INK
+			var rect := Rect2(button.center - button.size * 0.5, button.size)
+			var style := StyleBoxFlat.new()
+			style.bg_color = Color(0.07,0.08,0.10,alpha * (0.9 if pressed else 0.6))
+			style.border_color = Color(color, alpha * (0.9 if pressed else 0.65))
+			style.set_border_width_all(maxi(1, roundi(u)))
+			style.set_corner_radius_all(roundi(minf(button.size.y * 0.5, 28.0 * s)))
+			draw_style_box(style, rect)
+			var foreground := Color(color, minf(alpha * 1.5, 1.0))
+			if button.arrow != "":
+				_draw_symbol(button.center, button.arrow, 17.0 * (u if utility or id == "pause" else s), foreground)
+			elif font != null and not button.label.is_empty():
+				var font_size := roundi((19 if button.size.y < 90 * s else 22) * s)
+				var text: String = button.label
+				while font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x > button.size.x - 26 * s and text.length() > 2:
+					text = text.left(text.length() - 2).strip_edges() + "…"
+				var width := font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x
+				var baseline: float = button.center.y + (font.get_ascent(font_size) - font.get_descent(font_size)) * 0.5
+				draw_string(font, Vector2(button.center.x - width * 0.5, baseline), text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size, foreground)
+		if _editing:
+			for group in GROUP_NAMES:
+				var bounds := _group_bounds(group)
+				if bounds.has_area():
+					draw_rect(bounds.grow(8 * u), Color(ACCENT,0.55), false, 1.0 * u)
+			if font != null:
+				var hint := _t("Drag a control group. The game is paused.", "Перетаскивайте группы кнопок. Игра на паузе.")
+				draw_string(font, Vector2(vp_size.x * 0.2, safe_rect.end.y - 6 * u), hint, HORIZONTAL_ALIGNMENT_CENTER, vp_size.x * 0.6, roundi(19 * u), INK)
