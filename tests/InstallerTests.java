@@ -320,6 +320,32 @@ public final class InstallerTests {
       check(!new File(main + ".previous").exists(), "No stranded backup");
     }
     passed("interrupted publication recovers at all four rename phases");
+    File psDir = new File(root, "port-settings-mali");
+    psDir.mkdirs();
+    PortSettings ps = new PortSettings();
+    check(ps.disableOcclusionCulling, "Occlusion culling disabled by default");
+    check(PortSettings.MALI_AUTO.equals(ps.maliSafeMode), "Mali safe mode auto by default");
+    ps.renderer = PortSettings.RENDERER_COMPATIBILITY;
+    ps.maliSafeMode = PortSettings.MALI_ON;
+    ps.disableOcclusionCulling = false;
+    ps.save(psDir);
+    PortSettings psReload = PortSettings.load(psDir);
+    check(PortSettings.RENDERER_COMPATIBILITY.equals(psReload.renderer), "GLES3 renderer persisted");
+    check(PortSettings.MALI_ON.equals(psReload.maliSafeMode), "Mali safe mode persisted");
+    check(!psReload.disableOcclusionCulling, "Occlusion culling toggle persisted");
+    String cfgText = psReload.toGodotConfig();
+    check(cfgText.contains("renderer=\"gl_compatibility\""), "GLES3 written to cfg");
+    check(cfgText.contains("mali_safe_mode=\"on\""), "mali_safe_mode written to cfg");
+    check(cfgText.contains("disable_occlusion_culling=false"), "disable_occlusion_culling written to cfg");
+    check(psReload.summaryLine().contains("GLES3"), "GLES3 shown in summary");
+    File ovFile = new File(psDir, PortSettings.OVERRIDE_CFG_NAME);
+    check(ovFile.isFile(), "override.cfg written for GLES3");
+    String ovText = new String(PckPatcher.readFile(ovFile, 4096), StandardCharsets.UTF_8);
+    check(ovText.contains("gl_compatibility"), "override.cfg sets gl_compatibility");
+    psReload.renderer = PortSettings.RENDERER_MOBILE;
+    psReload.save(psDir);
+    check(!ovFile.exists(), "override.cfg removed when switching back to Vulkan Mobile");
+    passed("Mali/MediaTek Safe Mode & GLES3 settings + override.cfg persistence");
     System.out.println("Completed " + tests + " Java integration checks.");
   }
 }

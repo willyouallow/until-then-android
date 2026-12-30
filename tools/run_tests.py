@@ -19,7 +19,8 @@ def main():
         shutil.rmtree(data)
     classes.mkdir(parents=True, exist_ok=True)
     sources = [ROOT / 'src/launcher' / (name + '.java') for name in
-               ['PckPatcher', 'PatchApplier', 'PackImporter', 'PackFiles', 'SaveTransfer']]
+               ['PckPatcher', 'PatchApplier', 'PackImporter', 'PackFiles', 'SaveTransfer',
+                'PortSettings', 'LocalizationManager']]
     run_java(['-m', 'jdk.compiler/com.sun.tools.javac.Main', '--release', '8',
               '-cp', args.json, '-d', classes, *sources, *sorted((ROOT / 'tests').glob('*.java'))], args.java)
     command = ['-cp', str(classes) + ':' + str(args.json),

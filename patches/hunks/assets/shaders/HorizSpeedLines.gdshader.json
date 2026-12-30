@@ -1,0 +1,1 @@
+{"file":"assets/shaders/HorizSpeedLines.gdshader","hunks":[{"line":7,"del":1,"ins":["\tc = c > 1e-5 ? pow(c, 1.4) : 0.0;"]}]}

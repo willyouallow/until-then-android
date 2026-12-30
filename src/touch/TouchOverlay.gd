@@ -1,13 +1,81 @@
 class TouchOverlayLayer extends CanvasLayer:
 	var hud: TouchOverlayControl
+	var _perf_label: Label
+	var _perf_timer := 0.0
+	var _gpu_short := ""
 
 	func _init():
 		layer = 128
 		process_mode = Node.PROCESS_MODE_ALWAYS
+		if FileAccess.file_exists("user://localizations/active_extra.zip"):
+			ProjectSettings.load_resource_pack("user://localizations/active_extra.zip", false)
 
 	func _ready():
 		hud = TouchOverlayControl.new()
 		add_child(hud)
+		_setup_port_runtime()
+
+	func _setup_port_runtime():
+		var adapter := ""
+		var api_ver := ""
+		if RenderingServer != null:
+			adapter = str(RenderingServer.get_video_adapter_name()).strip_edges()
+			api_ver = str(RenderingServer.get_video_adapter_api_version()).strip_edges()
+		if not adapter.is_empty():
+			var is_vk := RenderingServer.get_rendering_device() != null
+			var api_str := ""
+			if is_vk:
+				api_str = ("Vulkan " + api_ver) if not api_ver.is_empty() else "Vulkan"
+			else:
+				var gl_parts := api_ver.split(" ")
+				api_str = (gl_parts[0] + " " + gl_parts[1] + " " + gl_parts[2]) if gl_parts.size() >= 3 and gl_parts[0] == "OpenGL" else "OpenGL ES 3"
+			var full_info := adapter + " (" + api_str + ")"
+			var f := FileAccess.open("user://last_gpu_info.txt", FileAccess.WRITE)
+			if f != null:
+				f.store_string(full_info)
+				f.close()
+			_gpu_short = adapter
+			if _gpu_short.length() > 28:
+				_gpu_short = _gpu_short.substr(0, 28)
+		var cfg := ConfigFile.new()
+		if cfg.load("user://port_settings.cfg") != OK:
+			return
+		var cap := int(cfg.get_value("graphics", "max_fps", 0))
+		if cap > 0:
+			Engine.max_fps = cap
+		if bool(cfg.get_value("hud", "show_perf_hud", false)):
+			var box := PanelContainer.new()
+			box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+			var sb := StyleBoxFlat.new()
+			sb.bg_color = Color(0.05, 0.07, 0.11, 0.72)
+			sb.set_corner_radius_all(6)
+			sb.content_margin_left = 8
+			sb.content_margin_right = 8
+			sb.content_margin_top = 3
+			sb.content_margin_bottom = 3
+			box.add_theme_stylebox_override("panel", sb)
+			box.set_anchors_preset(Control.PRESET_TOP_RIGHT)
+			box.offset_left = -360
+			box.offset_right = -78
+			box.offset_top = 14
+			box.offset_bottom = 42
+			_perf_label = Label.new()
+			_perf_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+			_perf_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+			_perf_label.add_theme_font_size_override("font_size", 13)
+			_perf_label.add_theme_color_override("font_color", Color(0.85, 0.96, 0.88, 0.95))
+			_perf_label.text = "-- FPS"
+			box.add_child(_perf_label)
+			add_child(box)
+
+	func _process(delta):
+		if _perf_label == null:
+			return
+		_perf_timer += delta
+		if _perf_timer >= 0.5:
+			_perf_timer = 0.0
+			var fps := int(round(Engine.get_frames_per_second()))
+			_perf_label.text = ("%d FPS • %s" % [fps, _gpu_short]) if not _gpu_short.is_empty() else ("%d FPS" % fps)
 
 	func trigger_back_or_pause():
 		if hud != null:

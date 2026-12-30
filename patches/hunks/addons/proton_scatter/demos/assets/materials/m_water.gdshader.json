@@ -1,0 +1,1 @@
+{"file":"addons/proton_scatter/demos/assets/materials/m_water.gdshader","hunks":[{"line":60,"del":1,"ins":["    vec3 _wn = cross(dFdx(view_pos.xyz), dFdy(view_pos.xyz));","    vec3 existingNormal = length(_wn) > 1e-5 ? normalize(_wn) : vec3(0.0, 0.0, 1.0);"]}]}

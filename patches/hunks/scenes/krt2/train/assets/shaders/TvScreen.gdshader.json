@@ -1,0 +1,1 @@
+{"file":"scenes/krt2/train/assets/shaders/TvScreen.gdshader","hunks":[{"line":46,"del":1,"ins":["\tvec2 px_size = 1.0 / max(vec2(textureSize(smp, 0)), vec2(1.0));"]},{"line":53,"del":1,"ins":["\tvec2 px_size = 1.0 / max(vec2(textureSize(smp, 0)), vec2(1.0));"]}]}

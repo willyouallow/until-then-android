@@ -1,0 +1,1 @@
+{"file":"scenes/_dlc_rdvt/ch1sc4/BakingMinigame/assets/shaders/2DOutline.gdshader","hunks":[{"line":22,"del":1,"ins":["\t\t\tfloat _w = width + 0.5;","\t\t\toffset = floor(sqrt(max(_w * _w - x * x, 0.0)));"]}]}

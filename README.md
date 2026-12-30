@@ -2,8 +2,8 @@
 
 English · [Русский](README.ru.md)
 
-**Local build 1.7 (versionCode 13)** uses the same package and signing
-certificate as versions 1.1–1.6. Save your progress and export a ZIP backup
+**Local build 1.8 (versionCode 14)** uses the same package and signing
+certificate as versions 1.1–1.7. Save your progress and export a ZIP backup
 before updating in place. The launcher checks the existing import on startup.
 Version 1.0 uses a separate package. See [migration instructions](docs/MIGRATION.md).
 
@@ -94,3 +94,30 @@ People installing the final APK only need their original PCK.
 
 Until Then belongs to Polychroma Games. This project is unaffiliated. Launcher
 code uses the [MIT license](LICENSE); it does not license the game or its content.
+
+## Port settings, custom GPU drivers and localizations (1.8)
+
+The pre-launch menu includes a three-tab **Port Settings** screen:
+
+- **Performance / Optimizers**: quick presets (Low / Balanced / High / PC / Custom),
+  renderer selection (`Mobile` Vulkan / `GLES3` OpenGL ES 3 Compatibility / `Forward+`),
+  3D render scale (50%–100%), Bilinear / FSR 1.0 scaling, anti-aliasing (Off / FXAA /
+  MSAA 2x / 4x), shadow atlas & softness (Off / 512 / 1024 / 2048 / 4096), FPS cap,
+  individual effect optimizers (SSR/reflections, SSAO/SSIL, VoxelGI/SDFGI, Bokeh DoF,
+  volumetrics/godrays, glow, debanding, occlusion culling), **MediaTek / Mali Safe Mode**
+  (`Auto` / `On` / `Off`), optional in-game FPS + GPU HUD, and shader cache cleanup.
+- **MediaTek / Dimensity / ARM Mali fixes**: 53 game shaders are patched automatically
+  inside the private PCK to eliminate Mali `NaN` / FP16 overflow / out-of-bounds LUT
+  `texelFetch` / dynamic sampler array artifacts and remove redundant `textureGrad` and
+  vertex displacement fetches; Mali / Immortalis / PowerVR GPUs automatically activate
+  safe shadow/bloom/clip defaults, and `GLES3` (`gl_compatibility`) provides a full
+  OpenGL ES 3 fallback for broken vendor Vulkan drivers.
+- **GPU Driver**: rootless custom Vulkan driver support (AdrenoTools / Mesa Turnip
+  `.zip` or ARM64 `.so`, Android 9+ on Adreno) via `libvkhook.so` + `PortHost`,
+  optional Adreno Turbo clocks (KGSL), automatic shader-cache clearing on switch,
+  and safe fallback to System Vulkan if a driver fails.
+- **Localizations**: import, apply, switch, and reversibly remove user-supplied
+  translation packs (`.zip` or Godot format-2 `.pck`) for any language (Russian,
+  Ukrainian, Polish, etc.). Original PCK index records are preserved for instant
+  lossless rollback to Original, Android-patched scripts are kept compatible, and
+  extra new localization files are mounted automatically at startup.

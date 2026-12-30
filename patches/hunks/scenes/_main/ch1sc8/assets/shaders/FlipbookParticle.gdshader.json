@@ -1,0 +1,1 @@
+{"file":"scenes/_main/ch1sc8/assets/shaders/FlipbookParticle.gdshader","hunks":[{"line":14,"del":1,"ins":["\tvec2 pixel_size = 1.0 / max(vec2(textureSize(smp, 0)), vec2(1.0));"]},{"line":17,"del":1,"ins":["\tvec2 lxy = max(sqrt(ddx * ddx + ddy * ddy), vec2(1e-5));"]}]}

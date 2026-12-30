@@ -1,0 +1,1 @@
+{"file":"scenes/sunken_garden/earth_tex/EarthOptimized.gdshader","hunks":[{"line":19,"del":1,"ins":["\tvec2 lxy = max(sqrt(ddx * ddx + ddy * ddy), vec2(1e-5));"]}]}

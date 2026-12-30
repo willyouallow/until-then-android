@@ -1,0 +1,1 @@
+{"file":"scenes/_main/ch6sc1a/RpgMinigame/BeamPartition.gdshader","hunks":[{"line":12,"del":1,"ins":["\tvec2 lxy = max(sqrt(ddx * ddx + ddy * ddy), vec2(1e-5));"]},{"line":27,"del":1,"ins":["\tvec2 px_size = 1.0 / max(vec2(textureSize(frame_1, 0)), vec2(1.0));"]}]}

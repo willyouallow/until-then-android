@@ -123,7 +123,25 @@ def update_manifest(data, version_code=None, test_package=False, version_name=No
                 result = result.replace(before, after)
             if changed != 1:
                 raise ValueError('Unexpected application ID string pool')
+    # Equal-length Godot host activity swap: com.godot.game.GodotApp -> com.godot.game.PortHost
+    old_host, new_host = 'com.godot.game.GodotApp', 'com.godot.game.PortHost'
+    if old_host.encode('utf-8') in result or old_host.encode('utf-16le') in result:
+        changed = 0
+        for encoding, terminator in [('utf-8', b'\0'), ('utf-16le', b'\0\0')]:
+            before, after = old_host.encode(encoding) + terminator, new_host.encode(encoding) + terminator
+            changed += result.count(before)
+            result = result.replace(before, after)
+        if changed != 1:
+            raise ValueError('Unexpected GodotApp host activity string pool')
     return result
+
+def encode_command_line(args):
+    out = bytearray(struct.pack('<I', len(args)))
+    for item in args:
+        raw = item.encode('utf-8')
+        out.extend(struct.pack('<I', len(raw)))
+        out.extend(raw)
+    return bytes(out)
 
 def dex_classes(data):
     count, offset = struct.unpack_from('<II', data, 96)

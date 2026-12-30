@@ -122,8 +122,26 @@ public final class PckPatcher implements Closeable {
     return b;
   }
 
+  public byte[] readRawRecord(String name) throws IOException {
+    Entry e = entry(name);
+    byte[] b = new byte[36];
+    file.seek(e.record);
+    file.readFully(b);
+    return b;
+  }
+
   public void commit(
       Map<String, byte[]> changes, File stateFile, JSONObject state, Progress progress)
+      throws IOException {
+    commitWithRestores(changes, Collections.emptyMap(), stateFile, state, progress);
+  }
+
+  public void commitWithRestores(
+      Map<String, byte[]> changes,
+      Map<String, byte[]> restoreRecords,
+      File stateFile,
+      JSONObject state,
+      Progress progress)
       throws IOException {
     File journal = journal(path);
     String id = UUID.randomUUID().toString();
@@ -135,7 +153,9 @@ public final class PckPatcher implements Closeable {
               ? new String(readFile(stateFile, 16 << 20), StandardCharsets.UTF_8)
               : JSONObject.NULL);
       JSONArray records = new JSONArray();
-      for (String name : changes.keySet()) {
+      Set<String> allTouched = new LinkedHashSet<>(changes.keySet());
+      allTouched.addAll(restoreRecords.keySet());
+      for (String name : allTouched) {
         Entry e = entry(name);
         file.seek(e.record);
         byte[] b = new byte[36];
@@ -166,6 +186,14 @@ public final class PckPatcher implements Closeable {
         next.put(item.getKey(), record.array());
         if (progress != null) progress.onProgress(++done, changes.size(), item.getKey());
       }
+      for (Map.Entry<String, byte[]> item : restoreRecords.entrySet()) {
+        if (!next.containsKey(item.getKey())) {
+          byte[] rawRec = item.getValue();
+          if (rawRec == null || rawRec.length != 36)
+            throw new IOException("Invalid restore record: " + item.getKey());
+          next.put(item.getKey(), rawRec);
+        }
+      }
       file.getFD().sync();
       done = 0;
       for (Map.Entry<String, byte[]> item : next.entrySet()) {
@@ -177,7 +205,7 @@ public final class PckPatcher implements Closeable {
       file.getFD().sync();
       state.put("transaction", id);
       atomicWrite(stateFile, state.toString().getBytes(StandardCharsets.UTF_8));
-      if (progress != null) progress.onProgress(changes.size(), changes.size(), "Installed");
+      if (progress != null) progress.onProgress(next.size(), Math.max(1, next.size()), "Installed");
       if (!journal.delete()) throw new IOException("Cannot finalize patch journal.");
     } catch (Throwable ex) {
       try {

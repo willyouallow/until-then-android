@@ -1,0 +1,1 @@
+{"file":"scenes/_dlc_rdvt/Ch2Sc1a/assets/shaders/SmoothTransparentSimple.gdshader","hunks":[{"line":8,"del":1,"ins":["\tvec2 lxy = max(sqrt(ddx * ddx + ddy * ddy), vec2(1e-5));"]},{"line":16,"del":1,"ins":["\treturn texture(smp, uv + uv_dxy_pixels * pixel_size);"]},{"line":20,"del":1,"ins":["\tvec2 px_size = 1.0 / max(vec2(textureSize(texture_albedo, 0)), vec2(1.0));"]}]}

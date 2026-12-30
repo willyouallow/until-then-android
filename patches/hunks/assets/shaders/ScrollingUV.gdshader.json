@@ -1,0 +1,1 @@
+{"file":"assets/shaders/ScrollingUV.gdshader","hunks":[{"line":13,"del":1,"ins":["\tvec2 pixel_size = 1.0 / max(vec2(textureSize(smp, 0)), vec2(1.0));"]},{"line":16,"del":1,"ins":["\tvec2 lxy = max(sqrt(ddx * ddx + ddy * ddy), vec2(1e-5));"]},{"line":35,"del":1,"ins":["\tEMISSION = vec3(k > 1e-4 ? pow(k, 32.0) : 0.0) * temp_emission.rgb * temp_emission.a;"]}]}
