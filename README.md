@@ -92,8 +92,11 @@ Developers can explicitly add an optional local translation with `--translation`
 Do not commit translation archives, PCKs, extracted game files or signing keys.
 People installing the final APK only need their original PCK.
 
-Until Then belongs to Polychroma Games. This project is unaffiliated. Launcher
-code uses the [MIT license](LICENSE); it does not license the game or its content.
+Until Then belongs to Polychroma Games. This project is unaffiliated. The
+[MIT license](LICENSE) applies only to the original launcher code and
+documentation in this repository. It does not apply to Until Then or any of its
+assets, scripts, audio, text, models or other game content, which remain the
+property of Polychroma Games and are not distributed by this project.
 
 ## Port settings, custom GPU drivers and localizations (1.8)
 
