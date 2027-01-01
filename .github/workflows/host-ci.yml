@@ -1,0 +1,69 @@
+name: Until Then Host CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      JSON_JAR: build/ci-deps/json-20231013.jar
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Download and verify the host-only JSON dependency
+        run: |
+          mkdir -p "$(dirname "$JSON_JAR")"
+          curl --fail --silent --show-error --location --retry 3 --connect-timeout 15 --max-time 120 \
+            https://repo.maven.apache.org/maven2/org/json/json/20231013/json-20231013.jar \
+            --output "$JSON_JAR"
+          printf '%s  %s\n' '0f18192df289114e17aa1a0d0a7f8372cc9f5c7e4f7e39adcf8906fe714fa7d3' "$JSON_JAR" | sha256sum --check --strict
+
+      - name: Check Python syntax
+        run: python -m compileall -q tools
+
+      - name: Test installer and save recovery with synthetic data
+        run: python -B tools/run_tests.py --json "$JSON_JAR"
+
+      - name: Rebuild the patch bundle without game data
+        run: python -B tools/build_bundle.py --output build/ci-patch-bundle.zip
+
+      - name: Verify bundled files match the sources
+        run: |
+          python - <<'PY'
+          from zipfile import ZipFile
+
+          with ZipFile('patch_bundle.zip') as tracked, ZipFile('build/ci-patch-bundle.zip') as rebuilt:
+              for archive in (tracked, rebuilt):
+                  assert archive.testzip() is None, 'Corrupt bundle entry'
+                  assert len(archive.namelist()) == len(set(archive.namelist())), 'Duplicate bundle entry'
+              # Deflate bytes can differ between zlib versions; compare extracted content.
+              expected = {name: tracked.read(name) for name in tracked.namelist()}
+              actual = {name: rebuilt.read(name) for name in rebuilt.namelist()}
+              assert expected == actual, 'patch_bundle.zip is out of date; rebuild it from patches/'
+              print(f'Verified {len(actual)} bundle entries against sources')
+          PY

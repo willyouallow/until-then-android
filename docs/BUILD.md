@@ -113,6 +113,12 @@ accessible save folder; it does not request or grant extra access.
 
 ## Checks
 
+GitHub Actions runs the game-independent checks on branch pushes and pull
+requests: Python syntax, Java installer/save recovery tests, and a rebuilt bundle
+content comparison. The host-only JSON dependency and external Actions are
+pinned by SHA-256 and commit SHA respectively. CI does not download a game PCK,
+use signing keys, publish an APK, or replace device and full-game testing.
+
 ```sh
 python tools/run_tests.py --json /path/to/json-20231013.jar
 ```
